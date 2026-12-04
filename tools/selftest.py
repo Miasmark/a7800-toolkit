@@ -3419,6 +3419,95 @@ LAST: THE TRADERS AND THE PIRATES AND THE STATION."""
         len(rows), p, c, t)
 
 
+def t_pack():
+    """pack.py: both formats come back byte for byte, in Python and from their own 6502
+    unpackers (assembled by asm.py, run in the simulator's CPU), on empty data, mostly
+    zeros, noise, runs and repeats longer than a token holds, a repeat that overlaps itself
+    and ones from far back; nothing is written past the end, and pk_runs never reads what
+    it wrote (so it can fill MARIA's RAM through a BankSet cart's bank-RAM window)."""
+    import random
+    import asm
+    import sim
+    import pack
+    rnd = random.Random(7800)
+    sprite = bytearray(2048)                       # a sprite block: mostly empty columns
+    for c in range(0, 2048, 29):
+        for k in range(rnd.randint(0, 4)):
+            sprite[(c + k * 256) % 2048] = rnd.randint(1, 255)
+    noise = bytes(rnd.randint(0, 255) for _ in range(700))
+    word = bytes(rnd.randint(1, 255) for _ in range(40))
+    sets = [
+        ("empty", b""),
+        ("one", b"\x05"),
+        ("sprite", bytes(sprite)),
+        ("noise", noise),
+        ("long runs", bytes(300) + b"\x11" * 300 + bytes(5) + b"\x22\x00\x23" * 50),
+        ("far repeats", word + noise[:600] + word + bytes(3000) + word * 4),
+        ("squares", bytes((v * v) & 0xFF for v in range(256)) + bytes((v * v) >> 8 for v in range(256))),
+    ]
+    code, entry = {}, {}
+    for f in ("runs", "lz"):
+        a = asm.Assembler()
+        code[f] = bytes(a.assemble(["PKSRC = $40", "PKDST = $42", "PKREF = $44", "    .org $E000"]
+                                   + pack.UNPACKER[f].split("\n")))
+        entry[f] = a.sym["pk_" + f]
+    DST, SRC = 0x1000, 0x8000
+
+    class Bus(object):
+        def __init__(self, f, packed, n):
+            self.mem = bytearray(0x10000)
+            self.mem[SRC:SRC + len(packed)] = packed
+            self.mem[0xE000:0xE000 + len(code[f])] = code[f]
+            self.mram = None                     # (no cartridge RAM for sim.CPU to watch)
+            self.n, self.f, self.written, self.readback = n, f, set(), 0
+
+        def read(self, addr):
+            addr &= 0xFFFF
+            if addr in self.written:
+                self.readback += 1
+            return self.mem[addr]
+
+        def write(self, addr, v):
+            addr &= 0xFFFF
+            assert addr < 0x200 or DST <= addr < DST + self.n, \
+                "pk_%s wrote $%04X, outside the output" % (self.f, addr)
+            if addr >= 0x200:
+                self.written.add(addr)
+            self.mem[addr] = v & 0xFF
+
+    rows = []
+    for name, data in sets:
+        sizes = []
+        for f in ("runs", "lz"):
+            packed = pack.PACKERS[f](data)
+            assert pack.UNPACK[f](packed) == data, (f, name)
+            bus = Bus(f, packed, len(data))
+            cpu = sim.CPU(bus)
+            bus.mem[0x40:0x44] = bytes([SRC & 0xFF, SRC >> 8, DST & 0xFF, DST >> 8])
+            cpu.s = 0xFD
+            cpu.push(0xFF)
+            cpu.push(0xEF)                           # (RTS comes back to $FFF0)
+            cpu.pc = entry[f]
+            c0, steps = cpu.cycles, 0
+            while cpu.pc != 0xFFF0:
+                cpu.step()
+                steps += 1
+                assert steps < 400000, "pk_%s ran away on %s" % (f, name)
+            assert bytes(bus.mem[DST:DST + len(data)]) == data, (f, name)
+            assert bus.mem[0x42] | bus.mem[0x43] << 8 == DST + len(data), "%s: DST not after the end" % f
+            assert bus.mem[0x40] | bus.mem[0x41] << 8 == SRC + len(packed) - 1, "%s: SRC not at the end" % f
+            if f == "runs":
+                assert bus.readback == 0, "pk_runs read back what it wrote (%s)" % name
+            sizes.append((len(packed), cpu.cycles - c0))
+        rows.append((name, len(data), sizes))
+    got = dict((n, z) for n, _l, z in rows)
+    assert got["sprite"][0][0] < 2048 * 0.6 and got["sprite"][1][0] < 2048 * 0.6, got["sprite"]
+    assert got["noise"][0][0] <= len(noise) + len(noise) // 127 + 2, got["noise"]
+    return "; ".join("%s %d -> runs %d (%d cycles), lz %d (%d cycles)" % (
+        n, l, z[0][0], z[0][1], z[1][0], z[1][1]) for n, l, z in rows) + \
+        "; unpackers %d and %d bytes" % (len(code["runs"]), len(code["lz"]))
+
+
 def t_firstlook_static():
     """firstlook's static half names what the cartridge is, with no MAME."""
     import firstlook
@@ -6080,6 +6169,7 @@ def main():
     r.check("dynamic annotations: RAM code, flat carts", t_dynamic_spaces)
     r.check("RTS-trick tables", t_rts_dispatch)
     r.check("text tokens", t_texttokens)
+    r.check("packed data", t_pack)
     r.check("first look (static)", t_firstlook_static)
 
     print("")

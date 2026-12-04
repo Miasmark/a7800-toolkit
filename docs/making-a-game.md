@@ -141,6 +141,34 @@ tables included. What was learned doing it:
   and the end mark that each line would otherwise carry: leave a token value free for it
   (`--limit`).
 
+## Packed data
+
+A cartridge's data can be kept packed and unpacked into RAM when it is needed: at a level's start,
+a screen change, a reset. `tools/pack.py` has two formats and the routine for each:
+
+- **runs** (`pk_runs`, 54 bytes): a count of zeros, or a count of bytes as they are. Most pictures
+  and sprite blocks are empty space, and on those it comes within a few percent of the second
+  format with a simpler routine.
+- **lz** (`pk_lz`, 90 bytes): bytes as they are, or a repeat of bytes already unpacked (how far
+  back, how many). It wins where data repeats itself without being empty: tables, maps, lists.
+
+What was learned using them:
+
+- **Only data.** Code can't be unpacked to run where the cartridge allows no code in RAM: on a
+  BankSet cart no code runs from cart RAM, and console RAM is usually the display lists'. Packing a
+  code bank gained little anyway (13.5K to 10.5K in lz).
+- **Where it goes decides the format.** `pk_lz` reads back what it has written, so its output must
+  be RAM the CPU can read. MARIA's RAM on a BankSet bank-RAM cart is written through
+  `$C000-$FFFF` and can't be read: unpack sprites there with `pk_runs`, or with `pk_lz` into the
+  CPU's RAM first and copy.
+- **Pick a format by the data, measured.** One game's ship image (73% empty) went from 5,408 bytes
+  to 1,969 in runs; its parts' patch lists did better as rectangles of masked cells, a format of
+  their own, than either general one. `--report` gives both sizes and zlib's on any file.
+- **Some tables are cheaper worked out than stored.** Squares, reciprocals and the like take a
+  short loop at reset; packing them still costs more than half their size.
+- **Unpack while nothing is shown.** Both routines run about 21-32 cycles a byte: a 4K block takes
+  0.05-0.1 s, which suits a level's load or a screen change, not a frame.
+
 ## The budget
 
 MARIA halts the 6502 while it draws, so "how much can my game compute" is a
