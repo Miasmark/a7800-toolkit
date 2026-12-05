@@ -2024,15 +2024,16 @@ def t_bankset_shared_ram():
 
 def t_bscheck():
     """tools/bscheck.py's bankset checker cartridge, in its --quick form: the bank-RAM form
-    runs its quick tests, page 2's first pass (every band black, every digit right), the idle
-    wait and all three soak flavours with every status PASS (or VIS/INFO/N/A where that is
-    what the form has) and MARIA's RAM as written; the form without RAM runs to its idle
-    wait the same way. Nothing here is a hardware result."""
+    runs its quick tests (the cartridge's own verdict: the CPU's side passed), page 2's first
+    pass (no red in any band, every digit right), the idle wait and all three soak flavours
+    with every status PASS (or VIS/INFO/N/A where that is what the form has), the soak
+    screen's band over MARIA's RAM without red and MARIA's RAM as written; the form without
+    RAM runs to its idle wait the same way. Nothing here is a hardware result."""
     import bscheck
     work = tempfile.mkdtemp(prefix="selftest-bscheck-")
     try:
         said = []
-        for form, frames, soak in (("6002", 2400, True), ("2002", 1000, False)):
+        for form, frames, soak in (("6002", 4200, True), ("2002", 1800, False)):
             v = bscheck.Variant(form, "2x128k", quick=True)
             img, info = bscheck.build(v)
             path = os.path.join(work, v.name + ".a78")
@@ -2045,8 +2046,12 @@ def t_bscheck():
             import sim
             bad += sim.rule_break_notes(bus)
             assert not bad, "%s: %s" % (v.name, "; ".join(bad[:4]))
+            if soak:
+                assert all(r["tests"][t][2] for t in ("S1", "S2", "S3")), "a soak flavour did not run"
+                assert w.soak, "the soak screen's band was never judged"
             said.append("%s %d page-2 states%s" % (form, len(w.judged),
-                                                    ", soak %d passes" % r["soak_passes"] if soak else ""))
+                                                    ", soak %d passes, %d soak band showings"
+                                                    % (r["soak_passes"], len(w.soak)) if soak else ""))
     finally:
         shutil.rmtree(work, True)
     return "all PASS: " + "; ".join(said)
@@ -2054,14 +2059,18 @@ def t_bscheck():
 
 def t_bscheck_mutants():
     """A fault put into the simulator makes the checker fail the test it is for: MARIA
-    reading the CPU's half (page 2's bands), the bank written one too high (A1, A4, A7), CPU
-    RAM reads giving MARIA's RAM (C5, classed MARIA-RAM), every 997th write into MARIA's RAM
-    lost (page 2, and MARIA's RAM), and one byte of a window bank flipped (A1, at its address)."""
+    reading the CPU's half (page 2's bands), the bank written one too high (A1, A4, A7), a
+    bank write taking effect one read late (A7, classed BANK), CPU RAM reads giving MARIA's
+    RAM (C5, classed MARIA-RAM), every 997th write into MARIA's RAM lost (page 2, and MARIA's
+    RAM), MARIA's RAM reading as her fixed bank (page 2), one byte of a window bank flipped
+    (A1, at its address), two $00 of the fixed bank read as $FF (A2's CRC), and in the soak
+    every 97th write into MARIA's RAM lost (the soak screen's band)."""
     import bscheck
     work = tempfile.mkdtemp(prefix="selftest-bscmut-")
     try:
         v = bscheck.Variant("6002", "2x128k", quick=True)
-        pick = ("mariacpu", "offbyone", "cramismram", "mramdrop", "romwin")
+        pick = ("mariacpu", "offbyone", "late1", "cramismram", "mramdrop", "mramfixed", "romwin",
+                "fix00ff", "soakmram")
         got = []
         for m in bscheck.mutants(v):
             if m[0] not in pick:
