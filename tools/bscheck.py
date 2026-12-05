@@ -14,31 +14,44 @@ cartridge, emulator or FPGA cart, in 6502 written here and assembled with `asm.p
   * the CPU half, every bank byte for byte, with each wrong byte classified: MARIA's half
     (every MARIA byte is the CPU byte inverted, so a read from the wrong side shows up as
     the complement), another bank, MARIA's RAM, one bit off, undriven, other (A1-A9:
-    banks, the fixed bank, $4000 on the forms without RAM, the 256 select values, which
-    addresses select, INC/DEC on the register, a switch taking effect on the very next
-    cycle, 4,096 rapid switches, the bank at entry);
+    banks, the fixed bank's CRC-16, $4000 on the forms without RAM, the 256 select values,
+    which addresses select, INC/DEC on the register, a switch taking effect on the very
+    next cycle -- the instruction after the write is `LDA #b` in an even bank and `LDX #b`
+    in an odd one, so an opcode fetched from the old bank shows when the two differ in
+    parity, as INC and DEC always do --, 4,096 rapid switches, the bank at entry);
   * MARIA's half, which the CPU cannot read: on page 2 every 1K of it is drawn over the
-    expected bytes in a band where a wrong bit is a red pixel and a right one is black, and
-    a row per bank shows that bank's digit, the bank picked by a display interrupt (B1-B3);
+    expected bytes in a band where a wrong bit is a red pixel (flickering, the drawing order
+    swapped every two frames) and a right one is black, and a row per bank shows that
+    bank's digit, the bank picked by a display interrupt (B1-B3);
   * the CPU's bank RAM (C1 March C- on four data backgrounds, C2 address in address and 1K
     tags, C3 walking bits, C4 all three under heavy DMA with a display interrupt switching
     banks every row, C5 crosstalk from writes into MARIA's RAM);
   * MARIA's RAM written through $C000-$FFFF the way a game's boot copy does it, with DMA off
     after a wait, right after CTRL is written at a random line, by read-modify-write
     instructions, and across 256 restarts through the reset vector (D1-D6; D4 is the CPU's
-    check that nothing else moved, the rest are drawn on page 2 against MARIA's fixed bank);
+    check that nothing else moved, the rest are drawn on page 2 against what the CPU wrote,
+    which is never MARIA's fixed bank nor its complement: byte = CPU byte ^ a key per page);
   * a soak that runs until reset: S1 MARIA-heavy with the bank switched for every row,
-    S2 the CPU switching banks itself and working both RAMs under DMA, S3 the boot path
-    again and again; every error counted, the first eight logged.
+    S2 the CPU switching banks itself (the same bank-specific instruction after each
+    switch) and working both RAMs under DMA, S3 the boot path again and again; every error
+    counted, the first eight logged. S2 checks each byte of its CPU RAM against what the
+    last sweep left before writing it again; S2 and S3 write MARIA's RAM a 1K block at a
+    time and the soak screen's band shows each block, after its last write, against what
+    was written, so a lost or misplaced write stays red until the band has shown it.
 
-The results are on three pages (select steps them): page 1, one photograph, says PASS or
-FAIL for every test with its error count, the first failure in full and the soak's time;
-the background is green when everything passed and red when anything failed (a register the
-CPU writes, so it is right even when the cartridge is not), and a TIA beep says the same.
-Page 2 is the MARIA panel, page 3 the failure log, the class counts and each bank's
-checksum beside the builder's. Fire starts the soak (it starts by itself ten seconds after
-the quick tests and the first pass over page 2). Reset reruns everything. A results block at
-$2200 (magic `BSCK`) holds every status and count for a harness to read; `--sim` reads it.
+The results are on three pages (select steps them). Page 1, one photograph, says PASS or
+FAIL for every test with its error count (hex), the first failure in full and the soak's
+time. The CPU cannot read what MARIA reads, so its verdict covers its own side only: the
+background is red when anything failed and amber when everything the CPU judges passed,
+with "MARIA SIDE NOT CPU-JUDGED: SEE PAGE 2" (a register the CPU writes, so it is right
+even when the cartridge is not); a TIA tone says the same (a middle beep, or a low buzz).
+An orange screen means DMA is off; one that stays orange for more than two seconds is a
+hang. Page 2 is the MARIA panel (each block DWELL frames, a counter of blocks and passes;
+pause holds a block and the joystick pushed right then steps), page 3 the failure log, the
+class counts and each bank's checksum beside the builder's. After the quick tests page 1
+shows for five seconds, then page 2 makes one pass, then page 1 again; fire starts the soak
+(it starts by itself ten seconds later). Reset reruns everything. A results block at $2200
+(magic `BSCK`) holds every status and count for a harness to read; `--sim` reads it.
 
 Variants (header bits, docs/cartridges.md "Bankset"): `e002` SuperGame halves with bank RAM
 and POKEY at $0800 (the form of Triangulum Privateer and Spelunky 7800), `6002` the same
@@ -50,7 +63,9 @@ selftest. The images are generated and not kept in the repository.
 
 `--sim FRAMES` runs the image in the simulator and judges it: every status in the results
 block, page 2's bands (any red pixel fails the block shown) and digit cells against the
-expected glyphs, and MARIA's RAM at the end against the bytes the tests wrote. Nothing the
+expected glyphs, the soak screen's band each time it moves, and MARIA's RAM at the end
+against the bytes the tests and the soak wrote. `--mutants DIR` runs the negative
+controls: faults put into the simulator, each of which must be caught where it says. Nothing the
 simulator says is a hardware result: it models the CPU, the mapper and MARIA's RAM exactly,
 DMA as stolen cycles, and draws a frame with one bank, so it cannot see what a cartridge
 gets wrong around a DMA burst's edges. That is what the cartridge is for.
@@ -84,6 +99,9 @@ TESTS = ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "B1", "B2", "B3",
          "C1", "C2", "C3", "C4", "C5", "D1", "D2", "D3", "D4", "D5", "D6",
          "S1", "S2", "S3", "PK"]
 TID = {n: i for i, n in enumerate(TESTS)}
+STATES = {0: "quick tests", 1: "results", 2: "page 2 first pass", 3: "idle", 4: "soak",
+          0xFF: "crashed"}
+ST_RESULTS, ST_TOUR, ST_IDLE, ST_SOAK = 1, 2, 3, 4
 STATUS = {0: "----", 1: "PASS", 2: "FAIL", 3: "INFO", 4: "N/A", 5: "VIS", 6: "RUN"}
 CLASSES = {1: "MARIA-HALF", 2: "BANK", 3: "MARIA-RAM", 4: "BIT", 5: "UNDRIVEN", 6: "OTHER"}
 
@@ -99,8 +117,10 @@ DLL_SOAK = 0x1D10
 ROWDL = 0x1D90          # 24 x 12
 BANDDL = 0x1EB0         # 7 x 18
 NBAND = 7               # the band's zones: four lines each, 40 bytes of a 1K block across
+DLL_SOAKB = 0x1F30      # the S2/S3 soak screen: text, the band over MARIA's RAM, stress rows
 INITEND = 0x1F9A
 ZTAB = 0x1FA0           # what each display interrupt does, in order (64)
+SOAKST = 0x2000         # the soak's bookkeeping of MARIA's RAM (16 block keys) and $7FF0's copy
 RES = 0x2200            # the results block
 EBUF = 0x2400           # 1K: expected bytes for the band, or one page of them
 FONTPG = 0xC8           # CHARBASE: the font is in every bank's glyph pages, $x800-$xFFF
@@ -108,14 +128,16 @@ D3PG = 0xD0             # the page the RMW test reads ($D000) and so writes ($10
 JT = 0xD100             # the fixed bank's jump table for the window's code
 
 # MARIA registers and the rest
-REGS = dict(INPTCTRL=0x01, BACKGRND=0x20, P0C2=0x22, P1C2=0x26, P2C2=0x2A, P3C2=0x2E,
+REGS = dict(SWCHA=0x0280, INPTCTRL=0x01, BACKGRND=0x20, P0C2=0x22, P1C2=0x26, P2C2=0x2A, P3C2=0x2E,
             P4C2=0x32, WSYNC=0x24, MSTAT=0x28, DPPH=0x2C, DPPL=0x30, CHARBASE=0x34,
             OFFSET=0x38, CTRL=0x3C, AUDC0=0x15, AUDF0=0x17, AUDV0=0x19, INPT4=0x0C,
             SWCHB=0x0282)
 CTRL_ON = 0x43          # DMA on, 320A (read mode 3), one-byte characters
 CTRL_OFF = 0x60
 COL = dict(white=0x0F, red=0x46, black=0x00, yellow=0x1E, blue=0x86, run=0x82, ok=0xC6,
-           bad=0x44)
+           bad=0x44, cpu=0x1A, dmaoff=0x38)
+SENT = 0xEE             # A and X before a bank switch whose next opcode is bank-specific
+DWELL = 64              # frames a page 2 block is on show (8 with --quick)
 
 ZP = ["ptr 2", "ptr2 2", "eptr 2", "wptr 2", "tp 2", "sp 2", "zq 2", "lf 2", "cptr 2",
       "frame 2", "cnt 2", "idlet 2", "soakt 2", "lp 2", "lsv 2",
@@ -125,7 +147,9 @@ ZP = ["ptr 2", "ptr2 2", "eptr 2", "wptr 2", "tp 2", "sp 2", "zq 2", "lf 2", "cp
       "swn", "f1", "f2", "bg0", "bg1", "mr", "mw", "mk", "acmp", "rlo", "rhi", "rhi1", "rlo1",
       "c5m", "tmp", "tmp2", "tmp3", "tq", "wcnt", "sgi", "sgj", "phase", "tourdone", "soakm",
       "soakrot", "dcnt", "dx", "bank0", "ib", "ib2", "lpg", "upd", "soaking", "mvv", "ek",
-      "dt", "lpx", "bxh", "beh", "bkind", "bdir"]
+      "dt", "lpx", "bxh", "beh", "bkind", "bdir", "ga", "gx", "sb", "dwc", "bnum 2", "primed",
+      "mkp", "dexp", "dgot", "dadr", "mk2", "mwn", "bgcol", "joyp", "ct", "idxs", "dlik", "dlit",
+      "dprev", "dleft", "dblk", "skst", "s3f"]
 
 
 def zp_equates():
@@ -220,6 +244,43 @@ class Variant(object):
             if all(bin(v ^ w).count("1") not in (0, 1, 8) for w in k2):
                 k2.append(v)
         self.k2 = k2
+        # MARIA's RAM is never the CPU's fixed bank or MARIA's (the complement): the byte for
+        # CPU address a is C(a) ^ mk[page] ^ gk[key], with mk and every mk ^ gk two to six
+        # bits (so neither equal nor complement, nor one bit from either); key 0 is what the
+        # D tests write, keys 1 and 2 the soak's alternate passes
+        pc = lambda x: bin(x).count("1")         # noqa: E731
+        while True:
+            g1, g2 = rng.randrange(256), rng.randrange(256)
+            if 3 <= pc(g1) <= 5 and 3 <= pc(g2) <= 5 and pc(g1 ^ g2) >= 3:
+                break
+        self.gk = [0, g1, g2]
+        self.mk = []
+        while len(self.mk) < 64:
+            x = rng.randrange(256)
+            if 3 <= pc(x) <= 5 and all(2 <= pc(x ^ g) <= 6 for g in (g1, g2)):
+                self.mk.append(x)
+        # D3's page: each byte read-modify-written into something that is neither itself, nor
+        # its complement, nor the soak's bytes, each by two bits or more
+        ops = [("INC", lambda c: (c + 1) & 0xFF)] * 0x60 + [("DEC", lambda c: (c - 1) & 0xFF)] * 0x60
+        ops += [("ASL", lambda c: (c << 1) & 0xFF)] * 0x20 + [("LSR", lambda c: c >> 1)] * 0x20
+        self.d3, self.d3e = [], []
+        for i in range(256):
+            op = ops[i][1]
+            while True:
+                c = rng.randrange(256)
+                e = op(c)
+                others = [c, c ^ 0xFF] + [c ^ self.mk[0x10] ^ g for g in self.gk[1:]]
+                if all(pc(e ^ o) >= 2 for o in others):
+                    break
+            self.d3.append(c)
+            self.d3e.append(e)
+
+    def mram_byte(self, cpu_byte, a, key):
+        """MARIA's RAM at CPU address a ($C000-$FFFF) as written with key, from the CPU's
+        fixed-bank byte there (D3's page in key 0 holds what its RMW wrote)."""
+        if key == 0 and (a >> 8) == D3PG:
+            return self.d3e[a & 0xFF]
+        return cpu_byte ^ self.mk[(a >> 8) & 0x3F] ^ self.gk[key]
 
     # -- the bytes the builder and the checker agree on
     def pattern(self, b, o):
@@ -229,7 +290,7 @@ class Variant(object):
     def id_block(self, b):
         txt = [code(c) for c in "BSCHK BANK " + hexs(b)]
         blk = [b, b ^ 0xFF, self.k2[b], self.n] + txt
-        blk += [(i * 7 + b * 13 + 1) & 0xFF for i in range(len(blk), 64)]
+        blk += [((i * 7 + 1) & 0xFF) ^ self.k2[b] for i in range(len(blk), 64)]
         return blk
 
     def gly(self, b):
@@ -256,17 +317,21 @@ def header_equates(v, extra=()):
     return L
 
 
-JTAB = ["ram_fail", "exp_byte", "lfsr", "rom_fail", "jitter"]
+JTAB = ["ram_fail", "exp_byte", "lfsr", "rom_fail", "jitter", "a7_chk"]
+A7INSN = (("w_sty", "STY $8000"), ("w_inc", "INC $8000"), ("w_dec", "DEC $8000"))
+OPC_EVEN, OPC_ODD = 0xA9, 0xA2          # LDA # in even banks, LDX # in odd ones
 
 
 def window_source(v):
-    """The code every bank carries at $8040-$8FFF, the same bytes in each but for the
-    immediate of three `LDA #` that must read the bank's own number."""
-    L = header_equates(v, ["J_%s = $%04X" % (n.upper(), JT + 3 * i) for i, n in enumerate(JTAB)])
+    """The code every bank carries at $8040-$8FFF, the same bytes in each but for three
+    instructions right after a write to the bank register: `LDA #b` in an even bank b,
+    `LDX #b` in an odd one, so both the opcode and its operand must come from the new bank."""
+    L = header_equates(v, ["J_%s = $%04X" % (n.upper(), JT + 3 * i) for i, n in enumerate(JTAB)]
+                       + ["SENT = $%02X" % SENT, "S2TOP = $%02X" % (0x4C if v.quick else 0x7C)])
     a = L.append
     a("    .org $8040")
-    # A7: the next fetch after a write to the register is from the new bank
-    for name, insn in (("w_sta", "STA $8000"), ("w_inc", "INC $8000"), ("w_dec", "DEC $8000")):
+    # A7: the very next fetch after a write to the register is from the new bank
+    for name, insn in A7INSN:
         a("%s:" % name)
         a("    " + insn)
         a("%s_i:" % name)
@@ -595,11 +660,24 @@ ws1ok:
 ; ---- S2: the CPU switches banks itself, from the window, and reads what it switched to ----
 w_s2:
     JSR J_LFSR
+    LDA curbank
+    STA sb
     LDA lf
     AND #MASK
     STA tb
-    STA $8000
+    TAY
+    LDA #SENT
+    TAX
+    JSR w_sty
+    STA ga
+    STX gx
+    LDA tb
     STA curbank
+    LDA #<w_sty_i
+    STA ptr
+    LDA #>w_sty_i
+    STA ptr+1
+    JSR J_A7_CHK
     LDA $8000
     CMP tb
     BEQ ws2b
@@ -640,57 +718,78 @@ ws2d:
 """
 
 WINDOW_CRAM_SOAK = r"""
-; S2's RAM: a moving inversion over 16 bytes of a window that walks through $4000-$7BFF
+; S2's RAM: 16 bytes of $4000-$7BFF ($4BFF with --quick) at a time, each first checked against what the last
+; sweep left (lo ^ rotl(hi) ^ generation), then given this sweep's value and read back;
+; the generation (mvv) steps when the window wraps, so a write that went to the wrong
+; address or was lost shows the next time round
 w_s2ram:
+    LDA cptr+1
+    ASL
+    ADC #0
+    STA mk
+    LDX mvv
+    DEX
+    TXA
+    EOR mk
+    STA mkp
+    LDA mk
+    EOR mvv
+    STA mk
+    LDA cptr
+    STA ptr
+    LDA cptr+1
+    STA ptr+1
     LDY #15
 ws2r1:
-    LDA mvv
-    STA (cptr),Y
-    LDA (cptr),Y
-    CMP mvv
+    LDA primed
     BEQ ws2r2
-    STA got
-    LDA mvv
+    TYA
+    ORA cptr
+    EOR mkp
     STA expv
-    LDA cptr
-    STA ptr
-    LDA cptr+1
-    STA ptr+1
-    LDA got
+    LDA (cptr),Y
+    CMP expv
+    BEQ ws2r2
     JSR J_RAM_FAIL
 ws2r2:
-    LDA mvv
+    TYA
+    ORA cptr
+    EOR mk
     EOR #$FF
     STA (cptr),Y
-    LDA (cptr),Y
-    STA got
-    LDA mvv
-    EOR #$FF
-    CMP got
-    BEQ ws2r3
     STA expv
-    LDA cptr
-    STA ptr
-    LDA cptr+1
-    STA ptr+1
-    LDA got
+    LDA (cptr),Y
+    CMP expv
+    BEQ ws2r3
     JSR J_RAM_FAIL
 ws2r3:
+    TYA
+    ORA cptr
+    EOR mk
+    STA (cptr),Y
+    STA expv
+    LDA (cptr),Y
+    CMP expv
+    BEQ ws2r4
+    JSR J_RAM_FAIL
+ws2r4:
     DEY
     BPL ws2r1
     LDA cptr
     CLC
     ADC #16
     STA cptr
-    BCC ws2r4
+    BCC ws2r5
     INC cptr+1
     LDA cptr+1
-    CMP #$7C
-    BCC ws2r4
+    CMP #S2TOP
+    BCC ws2r5
     LDA #$40
     STA cptr+1
     INC mvv
-ws2r4:
+    LDA #1
+    STA primed
+ws2r5:
     RTS
 """
 
@@ -715,8 +814,9 @@ def strings_block(strings):
 
 def fixed_source(v, wsym, common, imms, layout):
     """The fixed bank, $C000-$FFFF. `common` is the window code's bytes ($8040 on),
-    `imms` the bank offsets of its three own-number immediates, `layout` the display
-    lists (precomputed RAM image) and block tables."""
+    `imms` the bank offsets of its bank-specific bytes as (offset, kind: 0 the bank's number,
+    1 its parity's opcode), `layout` the display lists (precomputed RAM image) and block
+    tables."""
     NM1 = v.n - 1
     ext = ["%s = $%04X" % (k, val) for k, val in sorted(wsym.items())
            if k.startswith("w_")]
@@ -728,7 +828,12 @@ def fixed_source(v, wsym, common, imms, layout):
             "D6N = %d" % (16 if v.quick else 256), "A8N = %d" % (2 if v.quick else 16),
             "BUILDID = $%04X" % layout["buildid"],
             "FCOL_OK = $%02X" % COL["ok"], "FCOL_BAD = $%02X" % COL["bad"],
-            "FCOL_RUN = $%02X" % COL["run"], "FCOL_RED = $%02X" % COL["red"]]
+            "FCOL_RUN = $%02X" % COL["run"], "FCOL_RED = $%02X" % COL["red"],
+            "FCOL_CPU = $%02X" % COL["cpu"], "FCOL_DMAOFF = $%02X" % COL["dmaoff"],
+            "SENT = $%02X" % SENT, "OPC_EVEN = $%02X" % OPC_EVEN, "OPC_ODD = $%02X" % OPC_ODD,
+            "DWELL = %d" % (8 if v.quick else DWELL), "SOAKST = $%04X" % SOAKST,
+            "BLKKEY = $%04X" % SOAKST, "DSHAD = $%04X" % (SOAKST + 0x10)]
+    ext += ["MK_%02X = $%02X" % (0xC0 + i, m) for i, m in enumerate(v.mk)]
     for k, val in COL.items():
         ext.append("COL_%s = $%02X" % (k.upper(), val))
     for t, i in TID.items():
@@ -743,7 +848,7 @@ def fixed_source(v, wsym, common, imms, layout):
         a("    .byte " + ",".join("$%02X" % x for x in com[i:i + 32]))
     # D3's page: bytes an RMW turns into their own complement
     a("d3page:")
-    a("    .byte " + ",".join("$%02X" % x for x in d3_page()))
+    a("    .byte " + ",".join("$%02X" % x for x in v.d3))
     a("jt:")
     for n in JTAB:
         a("    JMP %s" % n)
@@ -768,24 +873,29 @@ def fixed_source(v, wsym, common, imms, layout):
     a("INVK2:")
     for i in range(0, 256, 32):
         a("    .byte " + ",".join("$%02X" % x for x in inv[i:i + 32]))
-    a("IDT:")
-    for b in range(v.n):
-        a("    .byte " + ",".join("$%02X" % x for x in v.id_block(b)))
+    a("IDTXT:")
+    a("    .byte " + ",".join("$%02X" % code(c) for c in "BSCHK BANK "))
+    a("MKT:")
+    a("    .byte " + ",".join("$%02X" % x for x in v.mk))
+    a("GKT:")
+    a("    .byte " + ",".join("$%02X" % x for x in v.gk))
+    if v.bankram:
+        a("D3E:")
+        for i in range(0, 256, 32):
+            a("    .byte " + ",".join("$%02X" % x for x in v.d3e[i:i + 32]))
     a("GLY:")
     for b in range(v.n):
         a("    .byte " + ",".join("$%02X" % x for x in v.gly(b)))
-    a("IDLO:")
-    a("    .byte " + ",".join("<IDT+%d" % (64 * b) for b in range(v.n)))
-    a("IDHI:")
-    a("    .byte " + ",".join(">IDT+%d" % (64 * b) for b in range(v.n)))
     a("GLYLO:")
     a("    .byte " + ",".join("<GLY+%d" % (32 * b) for b in range(v.n)))
     a("GLYHI:")
     a("    .byte " + ",".join(">GLY+%d" % (32 * b) for b in range(v.n)))
     a("IMMPG:")
-    a("    .byte " + ",".join("$%02X" % (o >> 8) for o in imms) + ",$FF")
+    a("    .byte " + ",".join("$%02X" % (o >> 8) for o, _k in imms) + ",$FF")
     a("IMMOF:")
-    a("    .byte " + ",".join("$%02X" % (o & 0xFF) for o in imms) + ",$FF")
+    a("    .byte " + ",".join("$%02X" % (o & 0xFF) for o, _k in imms) + ",$FF")
+    a("IMMK:")
+    a("    .byte " + ",".join("$%02X" % k for _o, k in imms) + ",$FF")
     a("FLT:")
     a("    .byte " + ",".join("$%02X,$%02X" % (f >> 8, f & 0xFF)
                              for f in layout["flt"]))
@@ -828,42 +938,18 @@ def fixed_source(v, wsym, common, imms, layout):
 
 def common_bytes(v, b, wbytes, imms):
     """Bank offsets $0000-$0FFF, the same in every bank but for the ID block, the three
-    immediates and the digit: the window's code, then eight pages that hold the digit
+    bank-specific instructions after a switch and the digit: the window's code, then eight pages that hold the digit
     (bytes 0-3) and the font (64-127), both inverted for MARIA."""
     out = bytearray(0x1000)
     out[0:64] = bytes(v.id_block(b))
     out[0x40:0x40 + len(wbytes)] = wbytes
-    for off in imms:
-        out[off] = b
+    for off, kind in imms:
+        out[off] = b if kind == 0 else (OPC_ODD if b & 1 else OPC_EVEN)
     g = v.gly(b)
     for q in range(8):
         base = 0x800 + q * 0x100
         out[base:base + 4] = bytes(g[q * 4:q * 4 + 4])
         out[base + 64:base + 128] = bytes(font_page(q))
-    return out
-
-
-def d3_page():
-    """$7F and $FF become their complements under INC, $80 and $00 under DEC, $55 under
-    ASL and ROL (carry clear), $AA under LSR and ROR (carry clear)."""
-    out = []
-    for i in range(256):
-        if i < 0x30:
-            out.append(0x7F)
-        elif i < 0x60:
-            out.append(0xFF)
-        elif i < 0x90:
-            out.append(0x80)
-        elif i < 0xC0:
-            out.append(0x00)
-        elif i < 0xD0:
-            out.append(0x55)
-        elif i < 0xE0:
-            out.append(0x55)
-        elif i < 0xF0:
-            out.append(0xAA)
-        else:
-            out.append(0xAA)
     return out
 
 
@@ -893,18 +979,22 @@ def fixed_strings(v):
         ("s_entry", "ENTRY BANK "), ("s_id", "ID "),
         ("s_running", "QUICK TESTS RUNNING     "),
         ("s_tour", "PAGE 2 FIRST PASS       "),
-        ("s_allpass", "QUICK TESTS: ALL PASS   "),
+        ("s_cpupass", "QUICK: CPU SIDE ALL PASS"),
         ("s_somefail", "QUICK TESTS: FAIL       "),
+        ("s_mariachk", "MARIA SIDE NOT CPU-JUDGED: SEE PAGE 2"),
         ("s_soaking", "SOAK RUNNING S"),
-        ("s_soak", "SOAK "), ("s_passes", " PASSES "), ("s_err", " ERR "),
+        ("s_soak", "SOAK TIME $"), ("s_passes", " S PASSES $"), ("s_err", " ERR "),
+        ("s_notrun", "NOT STARTED (FIRE STARTS IT)"),
         ("s_ff", "FIRST FAIL:"), ("s_none", "NONE"),
         ("s_crash", "CRASH "), ("s_brk", "BRK AT $"), ("s_stall", "STALL AT $"),
         ("s_irq", "IRQ AT $"), ("s_bank", " BANK "),
         ("s_help", "SELECT PAGE  PAUSE HOLD  FIRE SOAK"),
         ("s_p2", "PAGE 2: MARIA HALF AND MARIA RAM"),
-        ("s_p2b", "BAND: BLACK=RIGHT  RED=WRONG BIT"),
-        ("s_p2c", "ROW B SHOWS DIGIT B, RIGHT ONE THE"),
-        ("s_p2d", "FIXED BANK'S. BLOCK:"),
+        ("s_p2b", "BAND: BLACK=RIGHT  RED FLICKER=WRONG"),
+        ("s_p2c", "ROW B: DIGIT B; RIGHT DIGIT: FIXED BANK"),
+        ("s_p2d", "PAUSE HOLDS; THEN JOY RIGHT: NEXT"),
+        ("s_blkn", "BLOCK $"), ("s_of", " OF $"), ("s_tours", " PASSES $"),
+        ("s_mram", "M$"),
         ("s_p3", "PAGE 3: FAILURE LOG"),
         ("s_cls", "MH    BK    RM    BI    UD    OT"),
         ("s_flt", "CHECKSUMS (READ=BUILT)"),
@@ -913,7 +1003,7 @@ def fixed_strings(v):
         ("s_s2", "S2 CPU SWITCHES, RAM UNDER DMA "),
         ("s_s3", "S3 BOOT PATH REPEATED          "),
         ("s_exp", " EXP "), ("s_got", " GOT "), ("s_dol", " $"), ("s_b", " B"),
-        ("s_blk_d", "MRAM D-VIEW "), ("s_blk_w", "BANK "), ("s_blk_f", "FIXED "),
+        ("s_blk_d", "MARIA RAM "), ("s_blk_w", "BANK "), ("s_blk_f", "FIXED "),
         ("s_blk_l", "$4000 "),
         ("s_cl1", "MARIA-HALF"), ("s_cl2", "BANK "), ("s_cl3", "MARIA-RAM"),
         ("s_cl4", "BIT "), ("s_cl5", "UNDRIVEN"), ("s_cl6", "OTHER"),
@@ -936,6 +1026,8 @@ reset:
     TXS
     LDA #CTRL_OFF
     STA CTRL
+    LDA #FCOL_DMAOFF        ; a plain orange screen: DMA is off (for long: a hang)
+    STA BACKGRND
     LDA RES+$1E0           ; D6's restart loop in progress?
     CMP #$44
     BNE cold
@@ -1015,7 +1107,7 @@ cold2:
     STA OFFSET
     STA AUDV0
     LDA #FCOL_RUN
-    STA BACKGRND
+    STA bgcol
     LDA #FPS
     STA fdiv
     LDA #$40
@@ -1028,6 +1120,8 @@ cold2:
     JSR set_screen
     LDA #CTRL_ON
     STA CTRL
+    LDA bgcol
+    STA BACKGRND
     LDA #1
     STA page
     JSR draw_p1
@@ -1076,9 +1170,18 @@ dma_on:
     JSR wait_vbs
     LDA #CTRL_ON
     STA CTRL
+    LDA bgcol
+    STA BACKGRND
+    RTS
+dma_off:                    ; DMA off now, and the background orange while it is
+    LDA #CTRL_OFF
+    STA CTRL
+    LDA #FCOL_DMAOFF
+    STA BACKGRND
     RTS
 
-set_screen:                 ; A: 0 text, 1 panel, 2 soak (DLIs switch banks), 3 soak (they do not)
+set_screen:                 ; A: 0 text, 1 panel, 2 soak S1 (DLIs switch banks), 3 soak S2/S3 (the band
+                            ; over MARIA's RAM; DLIs do not switch)
     STA scr
     TAX
     LDA SCRDH,X
@@ -1099,9 +1202,9 @@ ss1:
     STA zidx
     RTS
 SCRDH:
-    .byte >DLL_TEXT,>DLL_PANEL,>DLL_SOAK,>DLL_SOAK
+    .byte >DLL_TEXT,>DLL_PANEL,>DLL_SOAK,>DLL_SOAKB
 SCRDL:
-    .byte <DLL_TEXT,<DLL_PANEL,<DLL_SOAK,<DLL_SOAK
+    .byte <DLL_TEXT,<DLL_PANEL,<DLL_SOAK,<DLL_SOAKB
 SCRZL:
     .byte <ZT_TEXT,<ZT_PANEL,<ZT_SOAK1,<ZT_SOAK2
 SCRZH:
@@ -1191,14 +1294,9 @@ ep_c2:
     BNE ep_c2
     LDA epo
     BNE ep_imm
-    LDX tb
-    LDA IDLO,X
-    STA ptr2
-    LDA IDHI,X
-    STA ptr2+1
     LDY #$3F
 ep_id:
-    LDA (ptr2),Y
+    JSR id_byte
     EOR inv
     STA (eptr),Y
     DEY
@@ -1212,7 +1310,7 @@ ep_im1:
     CMP epo
     BNE ep_im2
     LDY IMMOF,X
-    LDA tb
+    JSR imm_byte
     EOR inv
     STA (eptr),Y
 ep_im2:
@@ -1264,6 +1362,81 @@ ep_f1:
     BNE ep_f1
     RTS
 
+; id_byte: bank tb's ID block byte Y (0-63), in A. Keeps X and Y.
+id_byte:
+    STX idxs
+    CPY #4
+    BCS idb4
+    LDX tb
+    TYA
+    BEQ idb0
+    CMP #2
+    BCC idb1
+    BEQ idb2
+    LDA #N
+    JMP idbx
+idb0:
+    TXA
+    JMP idbx
+idb1:
+    TXA
+    EOR #$FF
+    JMP idbx
+idb2:
+    LDA K2,X
+    JMP idbx
+idb4:
+    CPY #15
+    BCS idb5
+    LDA IDTXT-4,Y
+    JMP idbx
+idb5:
+    CPY #17
+    BCS idb6
+    LDA tb
+    CPY #16
+    BEQ idb5b
+    LSR
+    LSR
+    LSR
+    LSR
+idb5b:
+    AND #$0F
+    TAX
+    LDA HEXC,X
+    JMP idbx
+idb6:                       ; (Y * 7 + 1) ^ K2[tb]
+    STY ct
+    TYA
+    ASL
+    ASL
+    ASL
+    SEC
+    SBC ct
+    CLC
+    ADC #1
+    LDX tb
+    EOR K2,X
+idbx:
+    LDX idxs
+    RTS
+
+; imm_byte: the bank-specific byte X of IMMPG/IMMOF for bank tb: its number, or (IMMK 1)
+; the opcode its parity gets. Keeps X and Y.
+imm_byte:
+    LDA IMMK,X
+    BNE imb1
+    LDA tb
+    RTS
+imb1:
+    LDA tb
+    LSR
+    LDA #OPC_EVEN
+    BCC imb2
+    LDA #OPC_ODD
+imb2:
+    RTS
+
 ; exp_byte: the CPU byte of bank tb at window address ptr, in A. Keeps X and Y.
 exp_byte:
     STX ex
@@ -1282,13 +1455,8 @@ exp_byte:
     LDA ptr
     CMP #$40
     BCS eb_cod
-    LDX tb
-    LDA IDLO,X
-    STA ptr2
-    LDA IDHI,X
-    STA ptr2+1
-    LDY ptr
-    LDA (ptr2),Y
+    TAY
+    JSR id_byte
     JMP eb_out
 eb_cod:
     LDX #0
@@ -1301,7 +1469,7 @@ eb_i1:
     LDA IMMOF,X
     CMP ptr
     BNE eb_i2
-    LDA tb
+    JSR imm_byte
     JMP eb_out
 eb_i2:
     INX
@@ -1370,32 +1538,56 @@ rf1:
     STA ek
     CMP #$10
     BCC rf3
-    LDA tb
-    CMP #NM1
-    BEQ rf4
-    LDX ek
+    LDX ek                  ; another window bank's pattern byte (any bank expected)
     LDA K1,X
     EOR ptr
     EOR got
     TAX
     LDA INVK2,X
     CMP #$FF
-    BEQ rf4
+    BEQ rf2
     CMP tb
     BEQ rf4
-    STA xinfo
-    LDA #2
-    STA cls
-    JMP rf9
-rf3:
+    JMP rf8
+rf2:
+    LDA tb                  ; or bank N-1's (the fixed bank's) byte where another was due
+    CMP #NM1
+    BEQ rf4
     LDA ek
-    ORA ptr
+    ORA #$C0
+    STA ptr2+1
+    LDA #0
+    STA ptr2
+    LDY ptr
+    LDA (ptr2),Y
+    CMP got
     BNE rf4
+    LDA #NM1
+    JMP rf8
+rf3:
+    LDA ek                  ; a byte that holds a bank's number: the ID, an operand
+    ORA ptr
+    BEQ rf3b
+    LDX #0
+rf3a:
+    LDA IMMPG,X
+    CMP #$FF
+    BEQ rf4
+    INX
+    CMP ek
+    BNE rf3a
+    LDA IMMOF-1,X
+    CMP ptr
+    BNE rf3a
+    LDA IMMK-1,X
+    BNE rf4
+rf3b:
     LDA got
     CMP #N
     BCS rf4
     CMP tb
     BEQ rf4
+rf8:
     STA xinfo
     LDA #2
     STA cls
@@ -1704,9 +1896,10 @@ a1_bank:
     JSR selb
     LDA tb
     JSR chk_id
-    LDA #0
+    LDA #$FF
     STA f1
     STA f2
+    LDA #0
     STA inv
     STA fforce
     STA lpg
@@ -1729,14 +1922,7 @@ a1b2:
 a1b3:
     LDA (wptr),Y
     STA got
-    CLC
-    ADC f1
-    ADC #0
-    STA f1
-    CLC
-    ADC f2
-    ADC #0
-    STA f2
+    JSR crc_byte
     LDA got
     CMP EBUF,Y
     BEQ a1b4
@@ -1748,7 +1934,38 @@ a1b4:
     INC lpg
     JMP a1b1
 
-; f16: the checksum of wptr up to (not including) eptr into f1/f2
+; crc_byte: A into the CRC-16 (CCITT, $1021) in f2 (high) and f1 (low). Keeps X and Y.
+crc_byte:
+    EOR f2
+    STA ct
+    LSR
+    LSR
+    LSR
+    LSR
+    EOR ct
+    STA ct
+    ASL
+    ASL
+    ASL
+    ASL
+    EOR f1
+    STA f2
+    LDA ct
+    LSR
+    LSR
+    LSR
+    EOR f2
+    STA f2
+    LDA ct
+    ASL
+    ASL
+    ASL
+    ASL
+    ASL
+    EOR ct
+    STA f1
+    RTS
+; f16: the CRC of wptr up to (not including) eptr into f2/f1
 f16:
     LDY #0
 f16a:
@@ -1760,14 +1977,7 @@ f16a:
     BEQ f16x
 f16b:
     LDA (wptr),Y
-    CLC
-    ADC f1
-    ADC #0
-    STA f1
-    CLC
-    ADC f2
-    ADC #0
-    STA f2
+    JSR crc_byte
     INC wptr
     BNE f16a
     INC wptr+1
@@ -1775,10 +1985,11 @@ f16b:
     JMP f16a
 f16x:
     RTS
-fixed_sum:                  ; the fixed bank's checksum against fchk, logged under tid
-    LDA #0
+fixed_sum:                  ; the fixed bank's CRC against fchk, logged under tid
+    LDA #$FF
     STA f1
     STA f2
+    LDA #0
     STA wptr
     LDA #$C0
     STA wptr+1
@@ -1947,6 +2158,8 @@ dtt2:
     LDA s_st0+3,Y
     JSR putc
     JSR space
+    LDA #code_DOL
+    JSR putc
     LDA RES+$43,X
     JSR puthex
     LDA RES+$42,X
@@ -1998,17 +2211,24 @@ CLSL:
 CLSH:
     .byte >s_cl1,>s_cl2,>s_cl3,>s_cl4,>s_cl5,>s_cl6
 
-draw_state:                 ; page 1's third line
+draw_state:                 ; page 1's third line, and its line 17
+    AT 17,0
+    LDA RES+$1F
+    CMP #2
+    BNE dst9
+    PRTS s_mariachk
+dst9:
     AT 2,8
     LDA RES+5
     BEQ dst0
-    CMP #1
+    CMP #2
     BEQ dst1
-    CMP #3
+    CMP #4
     BEQ dst3
     LDA RES+$1F
-    BNE dst2
-    PRTS s_allpass
+    CMP #1
+    BEQ dst2
+    PRTS s_cpupass
     RTS
 dst2:
     PRTS s_somefail
@@ -2062,6 +2282,11 @@ dp1c:
     RTS
 draw_soakline:
     PRT 18,0,s_soak
+    LDA soaking
+    BNE dsl1
+    PRTS s_notrun
+    RTS
+dsl1:
     LDA RES+$16
     JSR puthex
     LDA RES+$15
@@ -2245,6 +2470,27 @@ dsk1:
 dsk2:
     PRTS s_s2
 dsk4:
+    LDA soakm
+    CMP #2
+    BCC dsk4b
+    LDA #BANKRAM
+    BEQ dsk4b
+    AT 2,31
+    PRTS s_mram
+    LDA dblk
+    ASL
+    ASL
+    CLC
+    ADC #$40
+    JSR puthex
+    LDA #0
+    JSR puthex
+    LDA #code_SL
+    JSR putc
+    LDX dblk
+    LDA BLKKEY,X
+    JSR putnib
+dsk4b:
     AT 1,0
     PRTS s_soak
     LDA RES+$16
@@ -2319,12 +2565,33 @@ nmi_out:
     TAX
     PLA
     RTI
-nmi_hi:
+nmi_hi:                     ; $80 frame end, $FE background black (the soak's band), $FD back
     CMP #$80
+    BEQ nmi_fe
+    CMP #$FE
+    BNE nmi_h2
+    LDA #COL_BLACK
+    STA BACKGRND
+    JMP nmi_x
+nmi_h2:
+    CMP #$FD
     BNE nmi_x
+    LDA bgcol
+    STA BACKGRND
+    JMP nmi_x
+nmi_fe:
     LDA #0
     STA zidx
     JSR frame_end
+    LDA scr                 ; S1's screen: a bank for the lines below its rows and the top,
+    CMP #2                  ; a different one each frame
+    BNE nmi_fe2
+    LDA frame
+    AND #MASK
+    STA $8000
+    STA curbank
+    INC seq
+nmi_fe2:
     JMP nmi_out
 
 frame_end:
@@ -2415,6 +2682,7 @@ crash_irq:
     STA CTRL
     LDA #FCOL_BAD
     STA BACKGRND
+    STA bgcol
     LDA #1
     STA page
     JSR draw_p1
@@ -2600,7 +2868,7 @@ ta6a:
     LDA #0
     JMP selb
 
-t_a7:
+t_a7:                       ; every bank to every bank by STY, then INC and DEC from each
     LDA #0
     STA ib
 ta7a:
@@ -2609,16 +2877,20 @@ ta7a:
 ta7b:
     LDA ib
     JSR selb
-    LDA ib2
-    JSR w_sta
-    STA got
+    STA sb
+    LDA #SENT
+    TAX
+    LDY ib2
+    JSR w_sty
+    STA ga
+    STX gx
     LDA ib2
     STA tb
-    LDA #<w_sta_i+1
+    LDA #<w_sty_i
     STA ptr
-    LDA #>w_sta_i+1
+    LDA #>w_sty_i
     STA ptr+1
-    JSR a7_cmp
+    JSR a7_chk
     LDA ib2
     JSR chk_id
     INC ib2
@@ -2635,34 +2907,42 @@ ta7b:
 ta7c:
     LDA ib
     JSR selb
+    STA sb
+    LDA #SENT
+    TAX
     JSR w_inc
-    STA got
+    STA ga
+    STX gx
     LDA ib
     CLC
     ADC #1
     AND #MASK
     STA tb
-    LDA #<w_inc_i+1
+    LDA #<w_inc_i
     STA ptr
-    LDA #>w_inc_i+1
+    LDA #>w_inc_i
     STA ptr+1
-    JSR a7_cmp
+    JSR a7_chk
     LDA tb
     JSR chk_id
     LDA ib
     JSR selb
+    STA sb
+    LDA #SENT
+    TAX
     JSR w_dec
-    STA got
+    STA ga
+    STX gx
     LDA ib
     SEC
     SBC #1
     AND #MASK
     STA tb
-    LDA #<w_dec_i+1
+    LDA #<w_dec_i
     STA ptr
-    LDA #>w_dec_i+1
+    LDA #>w_dec_i
     STA ptr+1
-    JSR a7_cmp
+    JSR a7_chk
     LDA tb
     JSR chk_id
     INC ib
@@ -2671,15 +2951,59 @@ ta7c:
     BNE ta7c
     LDA #0
     JMP selb
-a7_cmp:
-    LDA got
+
+; a7_chk: after a switch from bank sb to tb by the instruction before ptr (the opcode's
+; address), the bank-specific `LDA #tb` (even) or `LDX #tb` (odd) left ga (A) and gx (X).
+; The other register must still hold SENT: if not, the opcode came from the old bank (the
+; switch took effect a cycle late); a wrong immediate means the operand did.
+a7_chk:
+    LDA tb
+    LSR
+    BCS a7k1
+    LDA gx
+    CMP #SENT
+    BNE a7k5
+    LDA ga
+    JMP a7k2
+a7k1:
+    LDA ga
+    CMP #SENT
+    BNE a7k5
+    LDA gx
+a7k2:
     CMP tb
-    BEQ a7c1
+    BEQ a7k9
+    STA got                 ; the operand is not the new bank's
     LDA tb
     STA expv
-    JMP rom_fail
-a7c1:
+    INC ptr
+    BNE a7k3
+    INC ptr+1
+a7k3:
+    JSR rom_fail
+    LDA ptr
+    BNE a7k4
+    DEC ptr+1
+a7k4:
+    DEC ptr
+a7k9:
     RTS
+a7k5:                       ; the opcode was the old bank's: log it as bank sb's byte
+    LDA tb
+    LSR
+    LDA #OPC_EVEN
+    LDX #OPC_ODD
+    BCC a7k6
+    LDA #OPC_ODD
+    LDX #OPC_EVEN
+a7k6:
+    STA expv
+    STX got
+    LDA sb
+    STA xinfo
+    LDA #2
+    STA cls
+    JMP log_fail
 
 t_a8:
     LDA #0
@@ -2719,9 +3043,9 @@ ta8b:
     JMP selb
 
 ; ======================================================================= the page 2 panel
-; the block list is segments: kind (0 MARIA's RAM against MARIA's fixed bank, 1 MARIA's
-; ROM against the expected bytes), bank, first X page, first E page (or page the
-; expected bytes are worked out from), number of 1K blocks
+; the block list is segments: kind (0 MARIA's RAM against what the CPU wrote there, 1
+; MARIA's ROM against the expected bytes), bank, first X page (what MARIA reads), first E
+; page (the CPU page the expected bytes are worked out from), number of 1K blocks
 panel_enter:
     JSR wait_vbs
     LDA #1
@@ -2741,11 +3065,11 @@ panel_enter:
     PRT 3,0,s_p2d
     RTS
 
-panel_step:                 ; once a frame while page 2 shows: six frames a block
-    LDA paused
-    BEQ pst0
-    RTS
-pst0:
+; panel_step: once a frame while page 2 shows. A block is set up with red off, then shown
+; for DWELL frames with the drawing order swapped every two frames (X red under E black,
+; then E red under X black), so a wrong bit flickers red either way. Pause holds the block;
+; held, the joystick pushed right steps to the next.
+panel_step:
     LDA phase
     BNE pst1
     LDA #0
@@ -2755,52 +3079,63 @@ pst0:
     JSR blk_setup
     LDA #1
     STA phase
+    LDA #0
+    STA dwc
     RTS
 pst1:
-    CMP #1
-    BNE pst3
     LDA #FCOL_RED
     STA P1C2
+    LDA dwc
+    LSR
+    AND #1
+    STA bdir
+    STA RES+$1D
+    JSR band_hi
     LDA sgi
     STA RES+$0D
     LDA sgj
     STA RES+$0E
-    LDA #0
-    STA RES+$1D
     LDA #1
     STA RES+$0C
-pst2:
-    INC phase
+    INC dwc
+    LDA paused
+    BEQ pst2
+    LDA SWCHA               ; held: right on the joystick (newly) steps on
+    AND #$80
+    TAX
+    LDA joyp
+    STX joyp
+    BEQ pst9
+    TXA
+    BEQ pst3
     RTS
+pst2:
+    LDA dwc
+    CMP #DWELL
+    BCC pst9
 pst3:
-    CMP #3
-    BNE pst4
-    LDA #1                  ; the other direction: E drawn red, X black over it
-    STA bdir
-    STA RES+$1D
-    JSR band_hi
-    JMP pst2
-pst4:
-    CMP #5
-    BNE pst2
     LDA #0
     STA phase
+    INC RES+$1B
     INC sgj
     LDX sgi
     LDA sgj
     CMP SEGN,X
-    BNE pst5
+    BNE pst9
     LDA #0
     STA sgj
     INC sgi
     LDA sgi
     CMP #NSEG
-    BNE pst5
+    BNE pst9
     LDA #0
     STA sgi
+    STA bnum
+    STA bnum+1
+    INC RES+$1E
     LDA #1
     STA tourdone
-pst5:
+pst9:
     RTS
 
 band_hi:                    ; the band's high bytes: X then E (bdir 0) or E then X (bdir 1)
@@ -2835,6 +3170,10 @@ bh3:
     RTS
 
 blk_setup:
+    INC bnum
+    BNE bs0
+    INC bnum+1
+bs0:
     LDX sgi
     LDA SEGT,X
     STA tb
@@ -2851,22 +3190,26 @@ blk_setup:
     CLC
     ADC SEGE,X
     STA epg
-    LDA bkind
-    BNE bs1
-    LDA epg
-    STA beh
-    JMP bs2
-bs1:
     LDA #>EBUF
     STA beh
-bs2:
     LDA #0
     STA bdir
     JSR band_hi
     LDA tb
     STA ZTAB+BANDZI
     LDA bkind
-    BEQ bs9
+    BNE bs3
+    LDA epg                 ; MARIA's RAM: the bytes the CPU wrote, with that block's key
+    LSR
+    LSR
+    AND #$0F
+    TAX
+    LDA BLKKEY,X
+    TAX
+    LDA epg
+    JSR mram_e
+    JMP bs9
+bs3:
     LDA #0
     STA fforce
     LDA #$FF
@@ -2899,16 +3242,25 @@ bs11:
     JSR puthex
     LDA #0
     JSR puthex
-    JSR space
-    LDA sgi
+    AT 5,0
+    PRTS s_blkn
+    LDA bnum+1
     JSR puthex
-    LDA sgj
+    LDA bnum
     JSR puthex
-    RTS
+    PRTS s_of
+    LDA #>NBLK
+    JSR puthex
+    LDA #<NBLK
+    JSR puthex
+    PRTS s_tours
+    LDA RES+$1E
+    JMP puthex
 
 panel_leave:
     JSR wait_vbs
     LDA #0
+    STA RES+$0C
     JSR set_screen
     LDA #COL_RED
     STA P1C2
@@ -2917,8 +3269,8 @@ panel_leave:
     JSR verdict_bg
     JMP draw_p1
 
-verdict:                    ; RES+$1F: 1 if any test failed or the program crashed
-    LDA #0
+verdict:                    ; RES+$1F: 1 if any test failed or the program crashed, else 2
+    LDA #2
     STA RES+$1F
     LDX #0
 vd1:
@@ -2938,23 +3290,26 @@ vd2:
     BEQ verdict_bg
     LDA #1
     STA RES+$1F
-verdict_bg:
-    LDA RES+$1F
-    BNE vb1
-    LDA #FCOL_OK
-    STA BACKGRND
-    RTS
-vb1:
+verdict_bg:                 ; red: something failed; amber: the CPU's side passed (MARIA's is
+    LDA #FCOL_RUN           ; judged by eye on page 2); blue: no verdict yet
+    LDX RES+$1F
+    BEQ vb2
+    LDA #FCOL_CPU
+    DEX
+    BNE vb2
     LDA #FCOL_BAD
+vb2:
     STA BACKGRND
+    STA bgcol
     RTS
 
-tone:                       ; a high beep when everything passed, a low buzz when not
+tone:                       ; a middle beep when the CPU's side passed, a low buzz when not
     LDA RES+$1F
-    BNE tn1
+    CMP #1
+    BEQ tn1
     LDA #4
     STA AUDC0
-    LDA #6
+    LDA #12
     STA AUDF0
     JMP tn2
 tn1:
@@ -2984,6 +3339,7 @@ np2:
     BNE np3
     JSR wait_vbs
     LDA #0
+    STA RES+$0C
     JSR set_screen
     JSR verdict_bg
     LDA #3
@@ -2995,6 +3351,9 @@ np3:
     JMP draw_p1
 
 ; ======================================================================= after the quick tests
+; state 1: the CPU's verdict on page 1 with its sound; state 2: page 2's first pass (it
+; starts after FPS5 frames or on select); state 3: page 1 again, idle until fire or ten
+; seconds; state 4: the soak
 after_tests:
     LDA #T_B1
     STA tid
@@ -3004,9 +3363,34 @@ after_tests:
     STA tid
     LDA #5
     JSR set_status
+    JSR verdict
     LDA #1
     STA RES+5
-    JSR draw_state
+    STA RES+$13
+    STA page
+    JSR draw_p1
+    JSR tone
+    LDA #<FPS5
+    STA idlet
+    LDA #>FPS5
+    STA idlet+1
+res1:
+    JSR service
+    BEQ res1
+    LDA swn
+    AND #$02
+    BNE res2
+    LDA idlet
+    BNE res1b
+    DEC idlet+1
+res1b:
+    DEC idlet
+    LDA idlet
+    ORA idlet+1
+    BNE res1
+res2:
+    LDA #2
+    STA RES+5
     JSR panel_enter
 tour1:
     JSR service
@@ -3016,13 +3400,9 @@ tour1:
     BEQ tour1
     JSR panel_leave
     JSR verdict
-    JSR verdict_bg
-    LDA #2
+    LDA #3
     STA RES+5
-    LDA #1
-    STA RES+$13
     JSR draw_p1
-    JSR tone
     LDA #<FPS10
     STA idlet
     LDA #>FPS10
@@ -3055,14 +3435,20 @@ idl4:
 
 ; ======================================================================= the soak
 soak:
-    LDA #3
+    LDA #4
     STA RES+5
     LDA #1
     STA soaking
     LDA #0
+    STA RES+$0C
     STA RES+$14             ; the soak's clock starts now
     STA RES+$15
     STA RES+$16
+    STA primed              ; S2's CPU RAM sweep: the first one sets, the rest check
+    STA cptr
+    LDA #$40
+    STA cptr+1
+    JSR mw_init
     LDA #0
     STA soakrot
     LDA SWCHB
@@ -3070,7 +3456,7 @@ soak:
     ROL
     ROL
     ROL
-    AND #3                  ; left difficulty in bit 0, right in bit 1: 1 S1, 2 S2, 3 S3
+    AND #3                  ; left difficulty A (bit 6) 1 S1, right A (bit 7) 2 S2, both 3 S3
     BNE sk0b
     LDA #1
     STA soakrot
@@ -3088,12 +3474,21 @@ sk_loop:
     BEQ sk1
     JSR soak_page
 sk1:
+    LDA page
+    CMP #4
+    BNE sk1b
+    LDA soakm
+    CMP #2
+    BCC sk1b
+    JSR soak_band
+sk1b:
     LDA frame
     AND #$0F
     BNE sk2
     JSR soak_draw
 sk2:
     LDA dcnt
+    CMP dlit
     BEQ sk3
     JSR dli_errs
 sk3:
@@ -3146,6 +3541,8 @@ soak_screen:                ; the screen for this page and soakm, from a vertica
     JSR wait_vbs
     LDA #0
     STA dlix
+    STA RES+$0C
+    STA skst
     LDA page
     CMP #4
     BEQ sks1
@@ -3159,6 +3556,8 @@ sks1:
     LDA #2
     JMP sks3
 sks2:
+    LDA #COL_BLACK
+    STA P1C2
     LDA #3
 sks3:
     JSR set_screen
@@ -3166,6 +3565,7 @@ sks3:
     LDA soakm
     CMP #2
     BNE sks4
+    JSR dli_prime
     LDA #BANKRAM
     STA dlix
 sks4:
@@ -3181,6 +3581,8 @@ soak_page:                  ; select during the soak: soak screen -> page 1 -> p
     BNE skp2
     LDA #1
     STA page
+    LDA #COL_RED
+    STA P1C2
     JMP soak_screen
 skp2:
     CMP #1
@@ -3195,7 +3597,6 @@ skp3:
 
 soak_draw:
     JSR verdict
-    JSR verdict_bg
     LDA page
     CMP #4
     BNE skd1
@@ -3207,24 +3608,42 @@ skd1:
 skd2:
     JMP draw_p3
 
-dli_errs:                   ; the display interrupt's own RAM check found something
-    LDA #0
-    STA dcnt
+dli_errs:                   ; the display interrupt's own RAM check found something: log the
+    LDA dcnt                ; first in full, count every one
+    TAX
+    SEC
+    SBC dlit
+    STX dlit
+    TAX
     LDA #T_S2
     STA tid
-    LDA #$F0
+    LDA dadr
+    ORA #$F0
     STA ptr
     LDA #$7F
     STA ptr+1
     LDA #$FF
     STA tb
-    LDA #6
-    STA cls
+    LDA dexp
+    STA expv
+    LDA dgot
+    STA got
+    STX tmp2
     LDA #0
     STA xinfo
-    STA got
-    STA expv
-    JMP log_fail
+    LDA #6
+    STA cls
+    JSR onebit
+    BCC dle1
+    LDA #4
+    STA cls
+dle1:
+    LDX tmp2
+dle2:
+    JSR log_fail
+    DEX
+    BNE dle2
+    RTS
 """
 
 
@@ -3284,6 +3703,8 @@ def variant_code(v):
     a("    TXS")
     a("    LDA #CTRL_ON")
     a("    STA CTRL")
+    a("    LDA bgcol")
+    a("    STA BACKGRND")
     a("    LDA #0")
     a("    STA RES+5")
     a("    LDA #1")
@@ -3441,11 +3862,14 @@ tpk4:
             a("    LSR")
         a("    ORA #$F0")
         a("    STA ptr+1")
+        a("    TAX")
+        a("    LDA MKT-$C0,X")
+        a("    STA mk2")
         a("    JSR wait_vbs")             # half the stripe: DMA off, after a wait
         a("    LDY #0")
         a("d6a:")
         a("    LDA (ptr),Y")
-        a("    EOR #$FF")
+        a("    EOR mk2")
         a("    STA (ptr),Y")
         a("    INY")
         a("    CPY #%d" % (stripe // 2))
@@ -3464,9 +3888,11 @@ tpk4:
         a("    BNE d6w")
         a("    LDA #CTRL_OFF")
         a("    STA CTRL")
+        a("    LDA #FCOL_DMAOFF")
+        a("    STA BACKGRND")
         a("d6b:")
         a("    LDA (ptr),Y")
-        a("    EOR #$FF")
+        a("    EOR mk2")
         a("    STA (ptr),Y")
         a("    INY")
         a("    CPY #%d" % (stripe & 0xFF))
@@ -3481,13 +3907,12 @@ tpk4:
         a("    STA RES+$1E0")
         a("    JMP after_d6")
     else:
-        a("dli_extra:")
-        a("s2_more:")
+        for stub in ("dli_extra", "s2_more", "s3_ram", "mram_e", "mw_init", "soak_band",
+                     "dli_prime"):
+            a(stub + ":")
         a("    RTS")
         a("d6_iter:")
         a("    JMP cold")
-        a("s3_ram:")
-        a("    RTS")
     a(S3_CODE)
     return "\n".join(L)
 
@@ -3597,6 +4022,8 @@ t_d1:
     JSR wait_vbs
     LDA #CTRL_OFF
     STA CTRL
+    LDA #FCOL_DMAOFF
+    STA BACKGRND
     LDA #$C0
     STA ptr+1
     LDA #0
@@ -3613,9 +4040,13 @@ td0:
     LDA #$C0
     STA ptr+1
     LDY #0
+td1a0:
+    LDX ptr+1
+    LDA MKT-$C0,X
+    STA mk2
 td1a:
     LDA (ptr),Y
-    EOR #$FF
+    EOR mk2
     STA (ptr),Y
     INY
     BNE td1a
@@ -3623,36 +4054,36 @@ td1a:
     INC ptr+1
     LDA ptr+1
     CMP #$D0
-    BNE td1a
+    BNE td1a0
     LDX #0
 td1b:
     LDA $D100,X
-    EOR #$FF
+    EOR #MK_D1
     STA $D100,X
     LDA $D200,X
-    EOR #$FF
+    EOR #MK_D2
     STA $D200,X
     LDA $D300,X
-    EOR #$FF
+    EOR #MK_D3
     STA $D300,X
     LDA $D400,X
-    EOR #$FF
+    EOR #MK_D4
     STA $D400,X
     INX
     BNE td1b
     LDY #0
 td1c:
     LDA $D500,Y
-    EOR #$FF
+    EOR #MK_D5
     STA $D500,Y
     LDA $D600,Y
-    EOR #$FF
+    EOR #MK_D6
     STA $D600,Y
     LDA $D700,Y
-    EOR #$FF
+    EOR #MK_D7
     STA $D700,Y
     LDA $D800,Y
-    EOR #$FF
+    EOR #MK_D8
     STA $D800,Y
     INY
     BNE td1c
@@ -3661,30 +4092,38 @@ td1c:
     LDA #$D9
     STA zq+1
     LDX #0
+td1d0:
+    LDY zq+1
+    LDA MKT-$C0,Y
+    STA mk2
 td1d:
     LDA (zq,X)
-    EOR #$FF
+    EOR mk2
     STA (zq,X)
     INC zq
     BNE td1d
     INC zq+1
     LDA zq+1
     CMP #$DC
-    BNE td1d
+    BNE td1d0
 STXSTY
     LDA #$DC
     STA ptr+1
     LDY #$20
+td1e0:
+    LDX ptr+1
+    LDA MKT-$C0,X
+    STA mk2
 td1e:
     LDA (ptr),Y
-    EOR #$FF
+    EOR mk2
     STA (ptr),Y
     INY
     BNE td1e
     INC ptr+1
     LDA ptr+1
     CMP #$E0
-    BNE td1e
+    BNE td1e0
     JMP dma_on
 
 ; D2: the same right after CTRL is written at a random line, without waiting
@@ -3702,24 +4141,32 @@ td2w:
     BNE td2w
     LDA #CTRL_OFF
     STA CTRL
+    LDA #FCOL_DMAOFF
+    STA BACKGRND
     LDA #$E0
     STA ptr+1
     LDA #0
     STA ptr
     TAY
+td2a0:
+    LDX ptr+1
+    LDA MKT-$C0,X
+    STA mk2
 td2a:
     LDA (ptr),Y
-    EOR #$FF
+    EOR mk2
     STA (ptr),Y
     INY
     BNE td2a
     INC ptr+1
     LDA ptr+1
     CMP #$F0
-    BNE td2a
+    BNE td2a0
     JMP dma_on
 
-; D3: read-modify-write instructions on bytes they turn into their own complement
+; D3: read-modify-write instructions on a page of bytes each turns into something else
+; (neither the byte nor its complement); only the final write counts: the 6502's dummy
+; write stores the byte read, which is the wipe value already there
 t_d3:
 d3_rmw:
     LDX #0
@@ -3781,6 +4228,8 @@ t_d6:
     JSR wait_vbs
     LDA #CTRL_OFF
     STA CTRL
+    LDA #FCOL_DMAOFF
+    STA BACKGRND
     LDA #$F0
     STA ptr+1
     LDA #0
@@ -3806,63 +4255,277 @@ td6a:
     STA RES+$1E3
     JMP ($FFFC)
 
-; the soak's own: a display interrupt (S2) writes and reads CPU RAM and writes MARIA's RAM
+; MARIA's RAM as the CPU wrote it: EBUF = the 1K from CPU page A on, with key X
+; (byte = CPU fixed-bank byte ^ MKT[page] ^ GKT[key]; D3's page in key 0 is D3E)
+mram_e:
+    STA ptr2+1
+    STX tmp3
+    LDA GKT,X
+    STA tmp2
+    LDA #0
+    STA ptr2
+    STA eptr
+    LDA #>EBUF
+    STA eptr+1
+    LDA #4
+    STA ek
+me1:
+    LDA tmp3
+    BNE me2
+    LDA ptr2+1
+    CMP #D3PG
+    BNE me2
+    LDY #0
+me1b:
+    LDA D3E,Y
+    STA (eptr),Y
+    INY
+    BNE me1b
+    JMP me3
+me2:
+    LDX ptr2+1
+    LDA MKT-$C0,X
+    EOR tmp2
+    STA tmp
+    LDY #0
+me2b:
+    LDA (ptr2),Y
+    EOR tmp
+    STA (eptr),Y
+    INY
+    BNE me2b
+me3:
+    INC alive
+    INC ptr2+1
+    INC eptr+1
+    DEC ek
+    BNE me1
+    RTS
+
+; ---- the soak's writes into MARIA's RAM: one 1K block at a time (RES+$3A), a page and an
+; offset in it ($3B, $3C), with key $3D (1 or 2, alternate passes). A finished pass records
+; its key for the block (BLKKEY); then, if the soak screen's band has moved on, the writer
+; takes the block the band just left, so the band never shows a block being written and
+; every block it shows holds exactly one pass's bytes: a lost or misplaced write stays
+; there until the band comes to it.
+mw_init:
+    LDA #15
+    STA RES+$3A
+    LDA #0
+    STA RES+$3B
+    STA RES+$3C
+    STA dblk
+    STA dleft
+    STA skst
+    LDA #1
+    STA RES+$3D
+    ; fall through
+dlik_set:                   ; the key dli_extra rewrites $F000-$F00F with
+    LDX BLKKEY+12
+    LDA GKT,X
+    EOR #MK_F0
+    STA dlik
+    RTS
+mw_chunk:                   ; A = bytes (64): the writer's next stripe
+    STA mwn
+    LDA RES+$3A
+    ASL
+    ASL
+    ORA RES+$3B
+    ORA #$C0
+    STA ptr+1
+    TAX
+    LDA MKT-$C0,X
+    LDX RES+$3D
+    EOR GKT,X
+    STA mk2
+    LDA RES+$3C
+    STA ptr
+    LDY #0
+mwc1:
+    LDA (ptr),Y
+    EOR mk2
+    STA (ptr),Y
+    INY
+    CPY mwn
+    BNE mwc1
+    INC alive
+    LDA RES+$3C
+    CLC
+    ADC mwn
+    STA RES+$3C
+    BNE mwc9
+    INC RES+$3B
+    LDA RES+$3B
+    CMP #4
+    BNE mwc9
+    LDA #0                  ; a pass over the block done
+    STA RES+$3B
+    LDX RES+$3A
+    LDA RES+$3D
+    STA BLKKEY,X
+    EOR #3
+    STA RES+$3D
+    JSR dlik_set
+    LDA dleft
+    BEQ mwc9
+    LDA #0
+    STA dleft
+    LDA dprev
+    STA RES+$3A
+mwc9:
+    RTS
+s2_more:                    ; S2: a stripe a pass, under DMA
+    LDA #64
+    JMP mw_chunk
+s3_ram:                     ; S3: eight stripes, with DMA off
+    LDA #8
+    STA tmp3
+s3r1:
+    LDA #64
+    JSR mw_chunk
+    DEC tmp3
+    BNE s3r1
+    RTS
+
+; soak_band: once a frame while the S2/S3 soak screen shows. The band shows block dblk
+; of MARIA's RAM against what the CPU last wrote there, DWELL frames, the drawing order
+; swapped every two, then moves on (skipping the block the writer is on).
+soak_band:
+    LDA skst
+    BNE sb1
+    LDA #0
+    STA RES+$0C
+    LDA #COL_BLACK
+    STA P1C2
+    LDA dblk
+    ASL
+    ASL
+    CLC
+    ADC #$40
+    STA bxh
+    LDA #>EBUF
+    STA beh
+    LDA #0
+    STA bdir
+    JSR band_hi
+    LDX dblk
+    LDA BLKKEY,X
+    TAX
+    LDA dblk
+    ASL
+    ASL
+    ORA #$C0
+    JSR mram_e
+    LDA #1
+    STA skst
+    LDA #0
+    STA dwc
+    RTS
+sb1:
+    LDA #FCOL_RED
+    STA P1C2
+    LDA dwc
+    LSR
+    AND #1
+    STA bdir
+    STA RES+$1D
+    JSR band_hi
+    LDA dblk
+    STA RES+$0D
+    TAX
+    LDA BLKKEY,X
+    STA RES+$0E
+    LDA #2
+    STA RES+$0C
+    INC dwc
+    LDA dwc
+    CMP #DWELL
+    BCC sb9
+    LDA #COL_BLACK          ; red off before the writer may take this block
+    STA P1C2
+    LDA #0
+    STA RES+$0C
+    LDA dblk
+    STA dprev
+    LDA #1
+    STA dleft
+sb2:
+    LDA dblk
+    CLC
+    ADC #1
+    AND #$0F
+    STA dblk
+    CMP RES+$3A
+    BEQ sb2
+    LDA #0
+    STA skst
+    INC RES+$1B
+sb9:
+    RTS
+
+; the soak's own: a display interrupt (S2) checks and writes CPU RAM $7FF0-$7FFF against
+; a copy (DSHAD), and rewrites $F000-$F00F of MARIA's RAM with what it holds. It keeps Y.
+dli_prime:                  ; the copy, as S2 starts
+    LDX #15
+dlp1:
+    LDA $7FF0,X
+    STA DSHAD,X
+    DEX
+    BPL dlp1
+    JMP dlik_set
 dli_extra:
     LDA zidx
     AND #$0F
     TAX
+    LDA $7FF0,X
+    CMP DSHAD,X
+    BEQ dlx0
+    JSR dli_rec
+dlx0:
     INC dx
     LDA dx
     STA $7FF0,X
+    STA DSHAD,X
     CMP $7FF0,X
     BEQ dlx1
-    INC dcnt
+    LDA $7FF0,X
+    JSR dli_rec
 dlx1:
+    LDA RES+$3A
+    CMP #12
+    BEQ dlx2
     LDA $F000,X
-    EOR #$FF
+    EOR dlik
     STA $F000,X
+dlx2:
     RTS
-s2_more:
-mram_stripe:                ; 64 bytes of MARIA's RAM wiped, then written as they should be
-    JSR lfsr
-    LDA lf
-    AND #3
-    TAX
-    LDA SH6,X
-    STA ptr
-    LDA lf+1
-    AND #$3F
-    ORA #$C0
-    STA ptr+1
-    LDY #63
-ms1:
-    LDA (ptr),Y
-    STA (ptr),Y
-    DEY
-    BPL ms1
-    LDY #63
-ms2:
-    LDA (ptr),Y
-    EOR #$FF
-    STA (ptr),Y
-    DEY
-    BPL ms2
+dli_rec:                    ; A was read at $7FF0+X where DSHAD,X was due
+    PHA
+    LDA dcnt
+    CMP dlit
+    BNE dlr1
+    PLA
+    PHA
+    STA dgot
+    LDA DSHAD,X
+    STA dexp
+    STX dadr
+dlr1:
+    PLA
+    INC dcnt
     RTS
-SH6:
-    .byte $00,$40,$80,$C0
-s3_ram:
-    JSR mram_stripe
-    JSR mram_stripe
-    JSR mram_stripe
-    JSR mram_stripe
-    JMP d3_rmw
 """
 
 
 S3_CODE = r"""
 ; S3: the boot path again: CTRL written at a random line, MARIA's RAM written with DMA off,
-; a page of a random bank checked byte for byte, DMA back on at the next vertical blank
+; a page of a random bank checked byte for byte, DMA back on at the next vertical blank.
+; With DMA off before the frame-end zone, MARIA raises no frame-end interrupt: the pass
+; does that frame's bookkeeping itself when it did not happen.
 s3_pass:
+    LDA frame
+    STA s3f
     JSR wait_vbe
     JSR lfsr
     LDA lf
@@ -3875,6 +4538,8 @@ s3w:
     BNE s3w
     LDA #CTRL_OFF
     STA CTRL
+    LDA #FCOL_DMAOFF
+    STA BACKGRND
     JSR s3_ram
     JSR lfsr
     LDA lf
@@ -3884,25 +4549,40 @@ s3w:
     LDA lf+1
     AND #$3F
     ORA #$80
-    STA epg
-    STA wptr+1
+    STA ptr+1
     LDA #0
-    STA inv
-    STA fforce
-    LDA #>EBUF
-    STA edst
-    JSR exp_page
-    JSR cmp_page
-    JMP dma_on
+    STA ptr
+s3c1:
+    LDY #0
+    LDA (ptr),Y
+    STA got
+    JSR exp_byte
+    CMP got
+    BEQ s3c2
+    STA expv
+    JSR rom_fail
+s3c2:
+    INC ptr
+    BNE s3c1
+    INC alive
+    JSR dma_on
+    LDA #0
+    STA zidx
+    LDA frame
+    CMP s3f
+    BNE s3x
+    JSR frame_end
+s3x:
+    RTS
 """
 
 
 def stx_sty_block():
     out = []
     for i in range(16):
-        out += ["    LDA $%04X" % (0xDC00 + i), "    EOR #$FF", "    TAX", "    STX $%04X" % (0xDC00 + i)]
+        out += ["    LDA $%04X" % (0xDC00 + i), "    EOR #MK_DC", "    TAX", "    STX $%04X" % (0xDC00 + i)]
     for i in range(16, 32):
-        out += ["    LDA $%04X" % (0xDC00 + i), "    EOR #$FF", "    TAY", "    STY $%04X" % (0xDC00 + i)]
+        out += ["    LDA $%04X" % (0xDC00 + i), "    EOR #MK_DC", "    TAY", "    STY $%04X" % (0xDC00 + i)]
     return "\n".join(out)
 
 
@@ -3966,27 +4646,39 @@ def layout(v):
             + entry4(0x2400 + lo2, 1, w2, 80) + entry4(0x2400 + lo2, 2, w2, 80) + [0, 0])
 
     # Each screen's frame-end interrupt is in its first 32 zones: the simulator walks no
-    # more (sim.Bus.MAX_ZONES); MARIA walks until vertical blank, so filler follows.
+    # more (sim.Bus.MAX_ZONES). MARIA walks until vertical blank, so blank zones follow it,
+    # the list covering 300 lines or more (PAL shows 292).
     def zone(lines, dl, dli=False):
         return [(0x80 if dli else 0) | (lines - 1), dl >> 8, dl & 0xFF]
 
-    def bottom():
-        return zone(16, BLANKDL, True) + zone(16, BLANKDL) + zone(16, BLANKDL) + zone(16, BLANKDL)
+    def bottom(d):
+        d = d + zone(16, BLANKDL, True)
+        fe = len(d) // 3
+        while sum((d[i] & 0x0F) + 1 for i in range(0, len(d), 3)) < 300:
+            d += zone(16, BLANKDL)
+        return d, fe
     top = zone(16, BLANKDL)
-    text = top + sum((zone(8, ROWDL + 12 * r) for r in range(24)), []) + bottom()
+    text = top + sum((zone(8, ROWDL + 12 * r) for r in range(24)), [])
     panel = top + sum((zone(8, ROWDL + 12 * r) for r in range(6)), [])
     for k in range(v.n):
         panel += zone(8, B1DL, True)
     panel += zone(2, BLANKDL, True)
     panel += sum((zone(4, BANDDL + 18 * z) for z in range(NBAND)), [])
-    panel += bottom()
     soak = top + sum((zone(8, ROWDL + 12 * r) for r in range(4)), [])
     for k in range(16):
         soak += zone(8, STRDL, True)
-    soak += bottom()
-    for addr, d, room in ((DLL_TEXT, text, 0x60), (DLL_PANEL, panel, 0xB0), (DLL_SOAK, soak, 0x80)):
-        assert len(d) <= room, (hex(addr), len(d))
-        assert len(d) // 3 - 3 <= 32, (hex(addr), len(d) // 3)
+    # S2/S3: the band (behind it a display interrupt makes the background black, and one
+    # after puts it back) over MARIA's RAM, then twelve stress rows
+    soakb = top + sum((zone(8, ROWDL + 12 * r) for r in range(4)), []) + zone(2, BLANKDL)
+    soakb += zone(4, BANDDL, True) + sum((zone(4, BANDDL + 18 * z) for z in range(1, NBAND)), [])
+    soakb += zone(2, BLANKDL)
+    for k in range(12):
+        soakb += zone(8, STRDL, True)
+    for addr, d, room in ((DLL_TEXT, text, 0x60), (DLL_PANEL, panel, 0xB0), (DLL_SOAK, soak, 0x80),
+                          (DLL_SOAKB, soakb, INITEND - DLL_SOAKB)):
+        d, fe = bottom(d)
+        assert len(d) <= room, (hex(addr), len(d), room)
+        assert fe <= 32, (hex(addr), fe)
         put(addr, d)
 
     def zt(items):
@@ -3994,7 +4686,7 @@ def layout(v):
     band_zi = v.n
     blocks = []                    # segments: (bank, X page, E page, kind, count)
     if v.bankram:
-        blocks.append((v.n - 1, 0xC0, 0x40, 0, 16))
+        blocks.append((v.n - 1, 0x40, 0xC0, 0, 16))
     js = [0, 6] if v.quick else list(range(16))
     for b in range(v.n):
         if v.quick:
@@ -4016,31 +4708,32 @@ def layout(v):
     return {
         "initblk": bytes(ram), "band_zi": band_zi, "segs": blocks,
         "zt_text": zt([]), "zt_panel": zt(list(range(v.n)) + [v.n - 1]),
-        "zt_soak1": zt([k % v.n for k in range(16)]), "zt_soak2": zt([0xFF] * 16),
+        "zt_soak1": zt([k % v.n for k in range(16)]), "zt_soak2": zt([0xFE, 0xFD] + [0xFF] * 11),
         "a1pages": a1pages,
         "equ": {"INITBLK": INITBLK, "INITLEN": INITEND - INITBLK, "DLL_TEXT": DLL_TEXT,
-                "DLL_PANEL": DLL_PANEL, "DLL_SOAK": DLL_SOAK, "BANDDL": BANDDL,
+                "DLL_PANEL": DLL_PANEL, "DLL_SOAK": DLL_SOAK, "DLL_SOAKB": DLL_SOAKB,
+                "BANDDL": BANDDL,
                 "FPS": 50 if v.pal else 60, "NTESTS": len(TESTS), "NSEG": len(blocks),
                 "NTESTS8": 8 * len(TESTS), "FPS10": 500 if v.pal else 600,
                 "FPS30": (5 if v.quick else 30) * (50 if v.pal else 60),
                 "RHI": 0x4F if v.quick else 0x7F, "RHI4": 0x43 if v.quick else 0x7F,
                 "NBG": 1 if v.quick else 4, "RESHDRLEN": 10,
-                "code_B": code("B"), "code_EQ": code("="), "SPC": code(" "), "NBAND": NBAND},
+                "code_B": code("B"), "code_EQ": code("="), "SPC": code(" "), "NBAND": NBAND,
+                "code_DOL": code("$"), "code_SL": code("/"), "NBLK": sum(sg[4] for sg in blocks),
+                "FPS5": 60 if v.quick else (250 if v.pal else 300)},
     }
 
 
 # ------------------------------------------------------------------------- the image
 def f16(data):
-    """The checker's Fletcher-16: sums mod 255 by end-around carry, as the 6502 adds."""
-    s1 = s2 = 0
+    """The checker's checksum: CRC-16, polynomial $1021, from $FFFF (CCITT), as crc_byte
+    works it out a byte at a time."""
+    crc = 0xFFFF
     for x in data:
-        s1 += x
-        if s1 > 255:
-            s1 -= 255
-        s2 += s1
-        if s2 > 255:
-            s2 -= 255
-    return (s2 << 8) | s1
+        t = (crc >> 8) ^ x
+        t ^= t >> 4
+        crc = ((crc << 8) ^ (t << 12) ^ (t << 5) ^ t) & 0xFFFF
+    return crc
 
 
 def build(v):
@@ -4054,7 +4747,9 @@ def build(v):
     wbytes, wsym = assemble(wsrc)
     if 0x8040 + len(wbytes) > 0x8800:
         raise SystemExit("the window code is %d bytes, past $87FF" % len(wbytes))
-    imms = [wsym[n + "_i"] + 1 - 0x8000 for n in ("w_sta", "w_inc", "w_dec")]
+    imms = []
+    for n, _insn in A7INSN:
+        imms += [(wsym[n + "_i"] - 0x8000, 1), (wsym[n + "_i"] + 1 - 0x8000, 0)]
     lay["buildid"] = 0
     nm1 = v.n - 1
 
@@ -4117,7 +4812,9 @@ def read_results(peek):
          "verdict": b(0x1F), "secs": w3(0x14), "soak_passes": w3(0x18),
          "crash": (b(0x20), b(0x21) | b(0x22) << 8, b(0x23), b(0x24) | b(0x25) << 8),
          "classes": {CLASSES[k + 1]: w3(0x28 + 3 * k) for k in range(6)},
-         "buildid": b(0x1F0) << 8 | b(0x1F1)}
+         "buildid": b(0x1F0) << 8 | b(0x1F1), "tours": b(0x1E), "episodes": b(0x1B),
+         "writer": (b(0x3A), b(0x3B), b(0x3C), b(0x3D)),
+         "blkkey": [peek(SOAKST + j) for j in range(16)]}
     r["tests"] = {}
     for i, t in enumerate(TESTS):
         o = 0x40 + 8 * i
@@ -4136,10 +4833,9 @@ def read_results(peek):
 
 def format_results(r):
     out = ["results block: %s, state %s, frame %d, quick tests %s, verdict %s" % (
-        "BSCK" if r["magic"] else "NO MAGIC",
-        {0: "quick tests", 1: "page 2 first pass", 2: "idle", 3: "soak", 0xFF: "crashed"}.get(
-            r["state"], r["state"]), r["frame"], "done" if r["quick_done"] else "not done",
-        "FAIL" if r["verdict"] else "pass")]
+        "BSCK" if r["magic"] else "NO MAGIC", STATES.get(r["state"], r["state"]), r["frame"],
+        "done" if r["quick_done"] else "not done",
+        {0: "none yet", 1: "FAIL", 2: "CPU side pass (MARIA side by eye)"}.get(r["verdict"], "?"))]
     row = []
     for t in TESTS:
         st, err, passes = r["tests"][t]
@@ -4173,6 +4869,8 @@ def judge(r, v, soak=False):
         bad.append("crashed")
     if not r["quick_done"]:
         bad.append("the quick tests did not finish")
+    elif r["verdict"] != 2:
+        bad.append("the cartridge's own verdict is %s" % {1: "FAIL"}.get(r["verdict"], r["verdict"]))
     want = {t: "PASS" for t in TESTS}
     want.update(A9="INFO", B1="VIS", B2="VIS", B3="VIS" if v.low == "bank" else "N/A",
                 PK="PASS" if v.p800 else "N/A",
@@ -4265,6 +4963,29 @@ class Panel(object):
         img.save(path)
 
 
+SOAK_BAND_Y = 16 + 4 * 8 + 2         # the S2/S3 soak screen's band
+SOAK_FRAMES = 4000                   # a --quick soak control: S1, S2 and S3 each run
+
+
+def judge_band(img, band_y):
+    """Red pixels in a band (four lines a zone, NBAND zones, from band_y). (Where neither
+    the bytes read nor the expected ones have a bit, the band shows the background: black
+    on page 2 and, by a display interrupt, on the soak screen, which the simulator draws
+    with the frame's first background.)"""
+    import palette as pal
+    red = pal.mame7800(COL["red"])
+    p = img.load()
+    n = 0
+    for y in range(band_y, band_y + 4 * NBAND):
+        if y >= img.height:
+            n += 320
+            continue
+        for x in range(320):
+            if p[x, y] == red:
+                n += 1
+    return n
+
+
 def seg_name(info, seg):
     sgi, sgj = seg
     segs = info["layout"]["segs"]
@@ -4273,35 +4994,41 @@ def seg_name(info, seg):
     bank, xh, eh, kind, _n = segs[sgi]
     x = (xh + 4 * sgj) << 8
     if kind == 0:
-        return "MARIA's RAM $%04X against MARIA's fixed bank $%04X" % (((eh + 4 * sgj) << 8), x)
+        return "MARIA's RAM $%04X against what the CPU wrote at $%04X" % (x, (eh + 4 * sgj) << 8)
     return "MARIA's half, bank %d at $%04X" % (bank, x)
 
 
 class Watch(object):
     """Follows a run frame by frame (an observer for sim.run): page 2's bands and digits
-    each time a new block is on show, and the results block."""
+    each time a new block is on show (each block and drawing order once), the soak
+    screen's band over MARIA's RAM each time it moves to a block, and the results block."""
 
     def __init__(self, info, render, peek, every=None):
         self.info, self.v = info, info["variant"]
         self.render, self.peek = render, peek
         self.panel = Panel(self.v)
         self.prev = None
-        self.judged = {}               # (segment, block) -> (red, digit misses)
+        self.judged = {}               # (segment, block, order) -> (red, digit misses)
+        self.soak = {}                 # (episode count, block, key, order) -> red pixels
         self.every = every
 
     def frame(self, frame):
         r = self.peek
-        vis, seg = r(RES + 0x0C), (r(RES + 0x0D), r(RES + 0x0E), r(RES + 0x1D))
-        cur = (vis, seg)
-        if vis and self.prev == cur and seg not in self.judged and self.render is not None:
-            img = self.render(frame)
-            sgi = seg[0]
-            segs = self.info["layout"]["segs"]
-            bank = segs[sgi][0] if sgi < len(segs) else 0
-            if img is None:
-                self.judged[seg] = (-1, -1)
-            else:
-                self.judged[seg] = self.panel.judge(img, bank)
+        vis = r(RES + 0x0C)
+        seg = (r(RES + 0x0D), r(RES + 0x0E), r(RES + 0x1D))
+        cur = (vis, seg, r(RES + 0x1B))
+        if vis and self.prev == cur and self.render is not None:
+            if vis == 1 and seg not in self.judged:
+                img = self.render(frame)
+                sgi = seg[0]
+                segs = self.info["layout"]["segs"]
+                bank = segs[sgi][0] if sgi < len(segs) else 0
+                self.judged[seg] = (-1, -1) if img is None else self.panel.judge(img, bank)
+            elif vis == 2:
+                key = (cur[2],) + seg
+                if key not in self.soak:
+                    img = self.render(frame)
+                    self.soak[key] = -1 if img is None else judge_band(img, SOAK_BAND_Y)
         self.prev = cur
         if self.every and frame % self.every == 0:
             print("  frame %d: state %d, test status %s" % (
@@ -4319,14 +5046,49 @@ class Watch(object):
                                                  ", E over X" if seg[2] else "",
                                                "not rendered" if red < 0 else
                                                "%d red band pixels, %d digit pixels wrong" % (red, dig)))
+        for (ep, blk, key, order), red in sorted(self.soak.items()):
+            if red:
+                bad.append("soak band, MARIA's RAM $%04X (key %d%s, showing %d): %s" % (
+                    0x4000 + 0x400 * blk, key, ", E over X" if order else "", ep,
+                    "not rendered" if red < 0 else "%d red pixels" % red))
         n = len(self.judged)
         return n, bad
 
 
-def expected_mram(img):
-    """MARIA's RAM as the tests leave it: MARIA's fixed bank, byte for byte."""
+def expected_mram(img, v, r=None, either=None):
+    """MARIA's RAM as the tests and the soak's writer leave it: the key of each 1K block
+    (and, in the block being written, the writer's key up to where it has got), from the
+    results block `r`; without it, as the D tests leave it (key 0). `either`, a set, gets
+    the offsets of the writer's stripe in progress, which may hold either key when a run
+    stops in the middle of one."""
     half = (len(img) - 128) // 2
-    return bytes(x ^ 0xFF for x in img[128 + half - 0x4000:128 + half])
+    cpu = img[128 + half - 0x4000:128 + half]
+    keys = r["blkkey"] if r else [0] * 16
+    wblk, wpg, wbyte, wkey = r["writer"] if r else (0, 0, 0, 0)
+    out = bytearray(0x4000)
+    at = wpg * 256 + wbyte
+    for o in range(0x4000):
+        j = o >> 10
+        key = keys[j]
+        if j == wblk and r and r["state"] == ST_SOAK:
+            k = (o & 0x3FF)
+            if k < at:
+                key = wkey
+            elif k < at + 64 and either is not None:
+                either.add(o)
+        out[o] = v.mram_byte(cpu[o], 0xC000 + o, key)
+    return bytes(out)
+
+
+def mram_diff(img, v, r, mram):
+    """Offsets where MARIA's RAM is not as written (the stripe in progress may hold either
+    of its two keys)."""
+    either = set()
+    exp = expected_mram(img, v, r, either)
+    wkey = r["writer"][3] if r else 0
+    return [o for o in range(0x4000) if mram[o] != exp[o] and not (
+        o in either and mram[o] == v.mram_byte(img[128 + (len(img) - 128) // 2 - 0x4000 + o],
+                                               0xC000 + o, wkey))]
 
 
 class _Stop(Exception):
@@ -4399,11 +5161,7 @@ def sim_verdict(img_bytes, info, r, w, mram, soak):
     if n < w.blocks_expected():
         bad.append("page 2 showed %d of its %d blocks" % (n, w.blocks_expected()))
     if v.bankram and mram is not None:
-        exp = expected_mram(img_bytes)
-        diff = [i for i in range(0x4000) if mram[i] != exp[i]]
-        if diff and r["state"] == 3 and len({i >> 6 for i in diff}) == 1 and all(
-                mram[i] == exp[i] ^ 0xFF for i in diff):
-            diff = []           # the soak stopped between wiping one 64-byte stripe and rewriting it
+        diff = mram_diff(img_bytes, v, r, mram)
         if diff:
             bad.append("MARIA's RAM: %d bytes not as the tests wrote them (first at $%04X)"
                        % (len(diff), 0x4000 + diff[0]))
@@ -4531,6 +5289,140 @@ def m_dli_ignored(bus, cpu, ctx):
     bus.mem = mem
 
 
+def _soaking(bus):
+    import sim
+    return bus.ram[sim.fold(RES + 5)] == ST_SOAK
+
+
+def m_mram_all_drop(bus, cpu, ctx):
+    """Every write into MARIA's RAM is lost."""
+    _patch_write(bus, lambda orig, a, val: None if a >= 0xC000 else orig(a, val))
+
+
+def m_mram_is_fixed(bus, cpu, ctx):
+    """MARIA's reads of $4000-$7FFF give MARIA's fixed bank (her RAM aliased onto it), and no
+    write reaches her RAM."""
+    m_mram_all_drop(bus, cpu, ctx)
+    img = open(ctx["path"], "rb").read()
+    half = (len(img) - 128) // 2
+    bus.mram[:] = bytes(x ^ 0xFF for x in img[128 + half - 0x4000:128 + half])
+
+
+def _late(k, soak_only=False):
+    """A write to the bank register takes effect k bus reads late."""
+    def hook(bus, cpu, ctx):
+        st = {"left": 0, "new": None}
+        ow, orr = bus.write, bus.read
+
+        def w(a, val):
+            a &= 0xFFFF
+            if 0x8000 <= a < 0xC000 and (not soak_only or _soaking(bus)):
+                old = bus.bank
+                ow(a, val)
+                st["new"], st["left"] = bus.bank, k
+                bus.bank = old
+                return
+            ow(a, val)
+
+        def r(a):
+            val = orr(a)
+            if st["left"]:
+                st["left"] -= 1
+                if not st["left"]:
+                    bus.bank = st["new"]
+            return val
+        bus.write, bus.read = w, r
+    return hook
+
+
+def _decode(f):
+    """Which writes select a bank: f(address) -> the address the mapper sees, or None."""
+    def hook(bus, cpu, ctx):
+        def w(orig, a, val):
+            t = f(a)
+            if t is not None and t != a:
+                orig(a, val)
+                orig(t, val)
+            elif t is not None:
+                orig(a, val)
+        _patch_write(bus, w)
+    return hook
+
+
+def m_read_selects(bus, cpu, ctx):
+    """A read of $8000-$BFFF selects the bank its data says (the register latches on any
+    access)."""
+    def r(orig, a):
+        val = orig(a)
+        if 0x8000 <= a < 0xC000:
+            b = bus.cart.map.bank_from_write(0x8000, val)
+            if b is not None:
+                bus.bank = b
+        return val
+    _patch_read(bus, r)
+
+
+def m_soak_mramdrop(bus, cpu, ctx):
+    """In the soak, every 97th write into MARIA's RAM is lost."""
+    n = [0]
+
+    def w(orig, a, val):
+        if a >= 0xC000 and _soaking(bus):
+            n[0] += 1
+            if n[0] % 97 == 0:
+                return
+        orig(a, val)
+    _patch_write(bus, w)
+
+
+def m_soak_onedrop(bus, cpu, ctx):
+    """In the soak, one write into MARIA's RAM (the 3000th) is lost."""
+    n = [0]
+
+    def w(orig, a, val):
+        if a >= 0xC000 and _soaking(bus):
+            n[0] += 1
+            if n[0] == 3000:
+                return
+        orig(a, val)
+    _patch_write(bus, w)
+
+
+def m_soak_cramalias(bus, cpu, ctx):
+    """In the soak, CPU RAM address line A10 is ignored."""
+    def fold(a):
+        return a & ~0x0400 if 0x4000 <= a < 0x8000 and _soaking(bus) else a
+    _patch_read(bus, lambda orig, a: orig(fold(a)))
+    _patch_write(bus, lambda orig, a, val: orig(fold(a), val))
+
+
+def m_soak_cstray(bus, cpu, ctx):
+    """In the soak, one write into CPU RAM (the 20,000th, after S2's first sweep) also lands
+    a page away, changed."""
+    n = [0]
+
+    def w(orig, a, val):
+        orig(a, val)
+        if 0x4000 <= a < 0x7C00 and _soaking(bus):
+            n[0] += 1
+            if n[0] == 20000:
+                orig(a ^ 0x0100, val ^ 0x5A)
+    _patch_write(bus, w)
+
+
+def m_soak_offbyone(bus, cpu, ctx):
+    """In the soak, the bank written is one more."""
+    m = bus.cart.map
+    orig = m.bank_from_write
+
+    def bfw(addr, value):
+        b = orig(addr, value)
+        if b is None or not _soaking(bus):
+            return b
+        return (b + 1) % bus.cart.nbanks
+    m.bank_from_write = bfw
+
+
 def _flip(offset):
     """A byte of the image (after the header) flipped."""
     def f(img):
@@ -4540,53 +5432,111 @@ def _flip(offset):
     return f
 
 
+def _fixed_00_ff(img, info):
+    """Two $00 bytes of the fixed bank's unused space turned into $FF, on both halves (so
+    MARIA's is still the CPU's inverted): what Fletcher-16 cannot see."""
+    b = bytearray(img)
+    half = (len(img) - 128) // 2
+    base = 128 + half - 0x4000
+    hi = info["fsym"]["high_end"]
+    for a in (hi + 3, hi + 77):
+        assert b[base + a - 0xC000] == 0x00
+        b[base + a - 0xC000] = 0xFF
+        b[base + half + a - 0xC000] = 0x00
+    return bytes(b)
+
+
 def mutants(v):
-    """[(name, what, hook, image patch, wanted)] for this variant."""
+    """[(name, what, hook, image patch, wanted, soak)] for this variant. `soak`: the fault
+    acts only in the soak, and the run goes on until each flavour has run."""
     n = v.n
     half = n * 0x4000
     out = [
-        ("mariacpu", "MARIA reads the CPU's half", m_mariacpu, None, ["panel"]),
+        ("mariacpu", "MARIA reads the CPU's half", m_mariacpu, None, ["panel"], False),
         ("offbyone", "the bank written is one more", _bank_fault(lambda b, val, nb: (b + 1) % nb),
-         None, ["A1", "A4", "A7"]),
+         None, ["A1", "A4", "A7"], False),
         ("halfmask", "the bank mask one bit short", _bank_fault(lambda b, val, nb: b % (nb // 2)),
-         None, ["A1", "A4"]),
+         None, ["A1", "A4"], False),
         ("romwin", "a byte of window bank 2's pattern flipped", None, _flip(2 * 0x4000 + 0x1023),
-         ["A1", "addr:A1:02:9023"]),
+         ["A1", "addr:A1:02:9023"], False),
         ("romfix", "a byte of the fixed bank flipped", None, _flip((n - 1) * 0x4000 + 0x0810),
-         ["A2", "A1", "addr:A1:00:8810"]),
-        ("rommaria", "a byte of MARIA's half flipped", None, _flip(half + 3 * 0x4000 + 0x0123), ["panel"]),
-        ("dliignored", "MARIA ignores the display interrupt's bank", m_dli_ignored, None, ["panel"]),
+         ["A2", "A1", "addr:A1:00:8810"], False),
+        ("fix00ff", "two $00 of the fixed bank read as $FF", None, "fix00ff", ["A2"], False),
+        ("rommaria", "a byte of MARIA's half flipped", None, _flip(half + 3 * 0x4000 + 0x0123),
+         ["panel"], False),
+        ("dliignored", "MARIA ignores the display interrupt's bank", m_dli_ignored, None,
+         ["panel"], False),
+        ("late1", "a bank write takes effect one read late", _late(1), None,
+         ["A7", "class:BANK"], False),
+        ("readsel", "a read of $8000-$BFFF selects", m_read_selects, None, ["A1"], False),
+        ("a13only", "only $8000-$9FFF selects", _decode(lambda a: None if 0xA000 <= a < 0xC000 else a),
+         None, ["A5"], False),
+        ("soakbank", "in the soak, the bank written is one more", m_soak_offbyone, None,
+         ["S1", "S2", "S3"], True),
+        ("soaklate1", "in the soak, a bank write takes effect one read late", _late(1, True), None,
+         ["S2"], True),
     ]
     if n == 16:
-        out.append(("bit3", "bank bit 3 dropped", _bank_fault(lambda b, val, nb: b & 7), None, ["A1", "A4"]))
+        out.append(("bit3", "bank bit 3 dropped", _bank_fault(lambda b, val, nb: b & 7), None,
+                    ["A1", "A4"], False))
     if v.bankram:
         out += [
-            ("cramalias", "CPU RAM address line A10 ignored", m_cram_alias, None, ["C1", "C2"]),
-            ("cramismram", "CPU RAM reads give MARIA's RAM", m_cram_is_mram, None, ["C5", "class:MARIA-RAM"]),
-            ("mramdrop", "every 997th write into MARIA's RAM lost", m_mram_drop, None, ["panel", "mram"]),
-            ("mramrmw", "RMW writes into MARIA's RAM lost", m_mram_rmw, None, ["panel", "mram"]),
-            ("c000cram", "$C000 writes also land in CPU RAM", m_c000_cram, None, ["D4"]),
-            ("c000rom", "$C000 writes also change the fixed bank", m_c000_rom, None, ["D4"]),
+            ("cramalias", "CPU RAM address line A10 ignored", m_cram_alias, None, ["C1", "C2"], False),
+            ("cramismram", "CPU RAM reads give MARIA's RAM", m_cram_is_mram, None,
+             ["C5", "class:MARIA-RAM"], False),
+            ("mramdrop", "every 997th write into MARIA's RAM lost", m_mram_drop, None,
+             ["panel", "mram"], False),
+            ("mramnone", "every write into MARIA's RAM lost", m_mram_all_drop, None,
+             ["panel", "mram"], False),
+            ("mramfixed", "MARIA's RAM reads give her fixed bank, writes lost", m_mram_is_fixed,
+             None, ["panel"], False),
+            ("mramrmw", "RMW writes into MARIA's RAM lost", m_mram_rmw, None, ["panel", "mram"], False),
+            ("c000cram", "$C000 writes also land in CPU RAM", m_c000_cram, None, ["D4"], False),
+            ("c000rom", "$C000 writes also change the fixed bank", m_c000_rom, None, ["D4"], False),
+            ("sel4000", "writes to $4000-$7FFF also select",
+             _decode(lambda a: (0x8000 | (a & 0x3FFF)) if 0x4000 <= a < 0x8000 else a), None,
+             ["A5"], False),
+            ("selc000", "writes to $C000-$FFFF also select",
+             _decode(lambda a: (0x8000 | (a & 0x3FFF)) if a >= 0xC000 else a), None, ["A5"], False),
+            ("soakmram", "in the soak, every 97th write into MARIA's RAM lost", m_soak_mramdrop,
+             None, ["soakband"], True),
+            ("soakmram1", "in the soak, one write into MARIA's RAM lost", m_soak_onedrop, None,
+             ["soakband"], True),
+            ("soakalias", "in the soak, CPU RAM A10 ignored", m_soak_cramalias, None, ["S2"], True),
+            ("soakstray", "in the soak, one CPU RAM write also lands elsewhere", m_soak_cstray,
+             None, ["S2"], True),
         ]
     return out
 
 
-def run_mutant(v, m, workdir, frames=3000):
-    """-> (caught, what was seen)."""
-    name, _what, hook, patch, want = m
+def run_mutant(v, m, workdir, frames=None):
+    """-> (caught, what was seen, what was missing)."""
+    name, _what, hook, patch, want, soak = m
     img, info = build(v)
-    if patch:
+    clean = img
+    if patch == "fix00ff":
+        img = _fixed_00_ff(img, info)
+    elif patch:
         img = patch(img)
     path = os.path.join(workdir, "%s-%s.a78" % (v.name, name))
     open(path, "wb").write(img)
-    r, w, bus = run_sim(path, frames, info, bus_hook=hook, until_state=2)
+
+    def h(bus, cpu, ctx):
+        ctx["path"] = path
+        if hook:
+            hook(bus, cpu, ctx)
+    if soak:
+        r, w, bus = run_sim(path, frames or SOAK_FRAMES, info, bus_hook=h)
+    else:
+        r, w, bus = run_sim(path, frames or 4000, info, bus_hook=h, until_state=ST_IDLE)
     mram = bytes(bus.mram) if getattr(bus, "mram", None) is not None else None
     n, pbad = w.report()
-    exp = expected_mram(img if not patch else build(v)[0])
     seen = {t for t in TESTS if r["tests"][t][0] == "FAIL"}
-    if pbad:
+    if any(not x.startswith("soak band") for x in pbad):
         seen.add("panel")
-    if mram is not None and mram != exp:
+    if any(x.startswith("soak band") for x in pbad):
+        seen.add("soakband")
+    if mram is not None and mram_diff(clean, v, r, mram):
         seen.add("mram")
     for k, cnt in r["classes"].items():
         if cnt:
@@ -4595,6 +5545,8 @@ def run_mutant(v, m, workdir, frames=3000):
         seen.add("addr:%s:%02X:%04X" % (e["test"], e["bank"], e["addr"]))
     if r["crash"][0]:
         seen.add("crash")
+    if soak and r["state"] != ST_SOAK:
+        seen.add("no soak")
     missing = [x for x in want if x not in seen]
     return not missing, sorted(x for x in seen if not x.startswith("addr:")) + [
         x for x in want if x.startswith("addr:") and x in seen], missing
@@ -4618,6 +5570,7 @@ def main(argv=None):
     ap.add_argument("--progress", type=int, metavar="N", help="with --sim: a status line every N frames")
     ap.add_argument("--mutants", metavar="DIR", help="run the negative controls (faults put into the "
                     "simulator, each of which must make a named test fail), working in DIR")
+    ap.add_argument("--only", metavar="NAMES", help="with --mutants: just these controls (comma list)")
     args = ap.parse_args(argv)
     todo = []
     if args.all:
@@ -4647,6 +5600,8 @@ def main(argv=None):
         if args.mutants:
             os.makedirs(args.mutants, exist_ok=True)
             for m in mutants(v):
+                if args.only and m[0] not in args.only.split(","):
+                    continue
                 ok, seen, missing = run_mutant(v, m, args.mutants)
                 print("  control %-10s %-46s %s  (failed: %s)" % (
                     m[0], m[1], "caught" if ok else "NOT CAUGHT, missing " + ", ".join(missing),
@@ -4662,7 +5617,8 @@ def main(argv=None):
             from sim import rule_break_notes
             bad += ["rule: " + n for n in rule_break_notes(bus)]
             n, _ = w.report()
-            print("  page 2: %d blocks judged of %d" % (n, w.blocks_expected()))
+            print("  page 2: %d blocks judged of %d; the soak's band judged %d times"
+                  % (n, w.blocks_expected(), len(w.soak)))
             if bad:
                 rc = 1
                 print("  NOT PASSED:")
