@@ -343,40 +343,55 @@ knows all of MARIA's half, and a read that comes from the wrong half is the comp
 byte. Each bank starts with an ID block (`$8000` holds the bank's number), then code that is the same
 in every bank (it runs from the window while the bank changes under it), then eight pages holding the
 bank's digit and the font, then a pattern `lo(a) ^ K1[page] ^ K2[bank]` that differs between banks at
-every address. The CPU's half is signed on its own (the hash covers the fixed bank, `$FFF9 = $C3`).
+every address. The three instructions right after a write to the bank register are `LDA #b` in an
+even bank and `LDX #b` in an odd one, so both the opcode and its operand must come from the new bank.
+What the CPU writes into MARIA's RAM is never MARIA's fixed bank nor its complement: the CPU's fixed
+byte XOR a key per page (2-6 bits), and on the soak's passes XOR a second key as well. The CPU's
+half is signed on its own (the hash covers the fixed bank, `$FFF9 = $C3`).
 
-**What it checks.** Page 1 has one line per test, PASS / FAIL / VIS (judged on page 2) / INFO /
-N/A with an error count, the first failure in full and the soak's time; the background is green when
-everything passed and red otherwise, and a TIA beep says the same.
+**What it checks.** Page 1 has one line per test, PASS / FAIL / VIS (judged by eye on page 2) /
+INFO / N/A with an error count (hex), the first failure in full and the soak's time. The CPU cannot
+read what MARIA reads, so its verdict is about its own side only: the background is red when anything
+failed and amber when everything the CPU judges passed, with "MARIA SIDE NOT CPU-JUDGED: SEE PAGE 2";
+a TIA tone says the same (a middle beep, a low buzz). An orange screen means DMA is off; one that
+stays orange for more than two seconds is a hang.
 
 | | |
 |---|---|
-| A1-A9 | every byte of every bank of the CPU's half (and a checksum per bank, page 3); the fixed bank's checksum; `$4000` (bank N-2 on `$2002`, read and recorded on `$A002`); all 256 values written to the register; writes at `$8000`, `$9FFF`, `$A5A5`, `$BFFF` select, at `$4000` and `$C000` (bank RAM) and reads do not; `INC`/`DEC $8000`; a store to the register made *from the window*, whose next instruction's operand must come from the new bank (every pair of banks); 4,096 switches each followed by a read; the bank showing at entry |
-| B1-B3 | page 2: a row per bank, each drawn after a display interrupt selected that bank, showing the digit MARIA reads in it; every 1K of MARIA's half drawn red under the expected bytes drawn black, then the other way round, so any wrong bit is a red pixel |
+| A1-A9 | every byte of every bank of the CPU's half (and a CRC-16 per bank, page 3); the fixed bank's CRC-16; `$4000` (bank N-2 on `$2002`, read and recorded on `$A002`); all 256 values written to the register; writes at `$8000`, `$9FFF`, `$A5A5`, `$BFFF` select, at `$4000` and `$C000` (bank RAM) and reads do not; `INC`/`DEC $8000`; a store to the register made *from the window*, whose next instruction (opcode and operand) must come from the new bank (every pair of banks: a switch a cycle late shows when the two banks differ in parity, and always after `INC`/`DEC`); 4,096 switches each followed by a read; the bank showing at entry |
+| B1-B3 | page 2: a row per bank, each drawn after a display interrupt selected that bank, showing the digit MARIA reads in it; every 1K of MARIA's half drawn red under the expected bytes drawn black, then the other way round, every two frames, so any wrong bit is a flickering red pixel; each 1K shows for 64 frames, with a counter of blocks and passes; pause holds one and the joystick pushed right then steps |
 | C1-C5 | the CPU's bank RAM: March C- on four data backgrounds, address in address and 1K tags, walking ones and zeros, the three again under heavy DMA with the bank switched every row, and CPU RAM read back after MARIA's RAM was written with other bytes |
-| D1-D6 | MARIA's RAM written through `$C000-$FFFF` with DMA off after a wait, right after `CTRL` was written at a random line, by read-modify-write instructions (on bytes they turn into their complement, so both of the 6502's writes matter), and a stripe at a time across 256 restarts through the reset vector; D4 is the CPU's check that nothing else moved; the result is drawn on page 2 against MARIA's fixed bank |
-| S1-S3 | the soak: reads anywhere in the window while display interrupts switch the bank every row (a read the interrupt overtook is retried, not counted); the CPU switching banks itself from the window and working both RAMs while interrupts do the same; the boot path again and again. The difficulty switches pick one (left S1, right S2, both S3); neither rotates them every 30 s |
+| D1-D6 | MARIA's RAM written through `$C000-$FFFF` with DMA off after a wait, right after `CTRL` was written at a random line, by read-modify-write instructions (only their final write counts: the dummy write stores the byte read, which is what the wipe left there), and a stripe at a time across 256 restarts through the reset vector; D4 is the CPU's check that nothing else moved; the result is drawn on page 2 against the bytes the CPU wrote, worked out by the CPU into console RAM |
+| S1-S3 | the soak: reads anywhere in the window while display interrupts switch the bank every row (a read the interrupt overtook is retried, not counted); the CPU switching banks itself from the window (the bank-specific instruction after each switch checked) and working both RAMs while interrupts do the same, each CPU RAM byte checked against what the last sweep left before it is written again; the boot path again and again. S2 and S3 write MARIA's RAM a 1K block at a time, and their screen's band shows each block against what was last written there (never the block being written), so a lost or misplaced write stays red until the band has shown it. The difficulty switches pick one (left A: S1, right A: S2, both A: S3); both B rotates them every 30 s |
 | PK | POKEY at `$0800`: `RANDOM` must change, and a short tone |
 
 Select steps the pages (page 3 is the failure log, the class counts and the checksums), pause holds
-page 2's scan, fire starts the soak (it starts by itself ten seconds after page 2's first pass), reset
+page 2's scan. After the quick tests page 1 shows the CPU's verdict for five seconds, page 2 makes
+one pass, page 1 comes back; fire starts the soak (it starts by itself ten seconds later), reset
 reruns everything. A results block at `$2200` (magic `BSCK`) holds every status, count and logged
 failure. `--quick` builds check a few pages of each bank, for tests.
 
 **In the simulator.** `--sim FRAMES` runs the image and judges it: the results block, page 2 rendered
 by `firstlook.Screen` each time a block is on show (the band all black, the digits against the
-expected glyphs; `--expect DIR` writes those as PNGs) and MARIA's RAM at the end against MARIA's fixed
-bank. `--mutants DIR` puts faults into the simulator and requires each to fail its test: MARIA reading
-the CPU's half, a bank one too high, a mask one bit short, bit 3 dropped, a flipped byte in each half,
-a display interrupt's bank ignored by MARIA, an aliased RAM address line, CPU RAM reading MARIA's RAM,
-lost writes into MARIA's RAM (every 997th, and read-modify-write ones), `$C000` writes landing in CPU
-RAM or the fixed bank. `t_bscheck` and `t_bscheck_mutants` in `selftest.py` run the quick forms.
+expected glyphs; `--expect DIR` writes those as PNGs), the soak screen's band each time it moves, and
+MARIA's RAM at the end against what the tests and the soak wrote. `--mutants DIR` puts faults into
+the simulator and requires each to fail its test: MARIA reading the CPU's half, a bank one too high, a
+mask one bit short, bit 3 dropped, a flipped byte in each half, two `$00` of the fixed bank read as
+`$FF`, a display interrupt's bank ignored by MARIA, a bank write taking effect one read late, reads
+selecting, only `$8000-$9FFF` selecting, `$4000` or `$C000` writes selecting, an aliased RAM address
+line, CPU RAM reading MARIA's RAM, writes into MARIA's RAM lost (every 997th, all of them,
+read-modify-write ones), MARIA's RAM reading as her fixed bank, `$C000` writes landing in CPU RAM or
+the fixed bank; and, in the soak only, the bank one too high, a switch one read late, every 97th or a
+single write into MARIA's RAM lost, CPU RAM A10 ignored, a stray CPU RAM write. `t_bscheck` and
+`t_bscheck_mutants` in `selftest.py` run the quick forms.
 
 The simulator draws a frame with one bank (the one selected when the frame starts) and treats DMA as
 stolen cycles, so a pass there says the program and the layout are right, not that a cartridge is: the
 cycle-level faults it exists for (the 6502's last or first cycle around a DMA burst read from the wrong
 half, a bank write taking effect a cycle late) show only on hardware, as A1/A7/C4/S1/S2 failures classed
-MARIA-HALF or BANK, and as red on page 2. Nothing it reports in the simulator is a hardware result.
+MARIA-HALF or BANK, and as red on page 2 or on the soak's band. The simulator also fires every display
+interrupt of a frame whose DMA S3 turns off part-way; MARIA does not, so S3 does that frame's
+bookkeeping itself. Nothing it reports in the simulator is a hardware result.
 Every screen keeps its frame-end display interrupt in its first 32 zones, which is all the simulator
 walks (`Bus.MAX_ZONES`).
 
