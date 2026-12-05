@@ -327,6 +327,59 @@ message. Treat every statement about a bankset image that rests on mainline MAME
 void. `capture.py` recognises the fork and uses debugger watchpoints; `mamecheck.py` does not
 yet drive it.
 
+### Checking a bankset cartridge
+
+`tools/bscheck.py` builds a test cartridge for a BankSet cart, emulator or FPGA cart: original
+6502, assembled with `asm.py`, nothing taken from any other cartridge. It goes past the Bankset Test
+Suite v1 above, which shows a title and a `BANK n` / `BANKRAM 1` line: it checks MARIA's half and
+MARIA's RAM as MARIA reads them, MARIA's RAM written through `$C000-$FFFF`, bank RAM under heavy
+DMA, and runs a soak that counts errors.
+
+    python tools/bscheck.py e002 --size 2x128k -o bscheck.a78     # the form of most bank-RAM games
+    python tools/bscheck.py --all out/                             # e002, 6002, 2002, a002; 2x64K-2x256K
+
+**The image.** Every byte of MARIA's half is the CPU's byte at the same place inverted, so the CPU
+knows all of MARIA's half, and a read that comes from the wrong half is the complement of the right
+byte. Each bank starts with an ID block (`$8000` holds the bank's number), then code that is the same
+in every bank (it runs from the window while the bank changes under it), then eight pages holding the
+bank's digit and the font, then a pattern `lo(a) ^ K1[page] ^ K2[bank]` that differs between banks at
+every address. The CPU's half is signed on its own (the hash covers the fixed bank, `$FFF9 = $C3`).
+
+**What it checks.** Page 1 has one line per test, PASS / FAIL / VIS (judged on page 2) / INFO /
+N/A with an error count, the first failure in full and the soak's time; the background is green when
+everything passed and red otherwise, and a TIA beep says the same.
+
+| | |
+|---|---|
+| A1-A9 | every byte of every bank of the CPU's half (and a checksum per bank, page 3); the fixed bank's checksum; `$4000` (bank N-2 on `$2002`, read and recorded on `$A002`); all 256 values written to the register; writes at `$8000`, `$9FFF`, `$A5A5`, `$BFFF` select, at `$4000` and `$C000` (bank RAM) and reads do not; `INC`/`DEC $8000`; a store to the register made *from the window*, whose next instruction's operand must come from the new bank (every pair of banks); 4,096 switches each followed by a read; the bank showing at entry |
+| B1-B3 | page 2: a row per bank, each drawn after a display interrupt selected that bank, showing the digit MARIA reads in it; every 1K of MARIA's half drawn red under the expected bytes drawn black, then the other way round, so any wrong bit is a red pixel |
+| C1-C5 | the CPU's bank RAM: March C- on four data backgrounds, address in address and 1K tags, walking ones and zeros, the three again under heavy DMA with the bank switched every row, and CPU RAM read back after MARIA's RAM was written with other bytes |
+| D1-D6 | MARIA's RAM written through `$C000-$FFFF` with DMA off after a wait, right after `CTRL` was written at a random line, by read-modify-write instructions (on bytes they turn into their complement, so both of the 6502's writes matter), and a stripe at a time across 256 restarts through the reset vector; D4 is the CPU's check that nothing else moved; the result is drawn on page 2 against MARIA's fixed bank |
+| S1-S3 | the soak: reads anywhere in the window while display interrupts switch the bank every row (a read the interrupt overtook is retried, not counted); the CPU switching banks itself from the window and working both RAMs while interrupts do the same; the boot path again and again. The difficulty switches pick one (left S1, right S2, both S3); neither rotates them every 30 s |
+| PK | POKEY at `$0800`: `RANDOM` must change, and a short tone |
+
+Select steps the pages (page 3 is the failure log, the class counts and the checksums), pause holds
+page 2's scan, fire starts the soak (it starts by itself ten seconds after page 2's first pass), reset
+reruns everything. A results block at `$2200` (magic `BSCK`) holds every status, count and logged
+failure. `--quick` builds check a few pages of each bank, for tests.
+
+**In the simulator.** `--sim FRAMES` runs the image and judges it: the results block, page 2 rendered
+by `firstlook.Screen` each time a block is on show (the band all black, the digits against the
+expected glyphs; `--expect DIR` writes those as PNGs) and MARIA's RAM at the end against MARIA's fixed
+bank. `--mutants DIR` puts faults into the simulator and requires each to fail its test: MARIA reading
+the CPU's half, a bank one too high, a mask one bit short, bit 3 dropped, a flipped byte in each half,
+a display interrupt's bank ignored by MARIA, an aliased RAM address line, CPU RAM reading MARIA's RAM,
+lost writes into MARIA's RAM (every 997th, and read-modify-write ones), `$C000` writes landing in CPU
+RAM or the fixed bank. `t_bscheck` and `t_bscheck_mutants` in `selftest.py` run the quick forms.
+
+The simulator draws a frame with one bank (the one selected when the frame starts) and treats DMA as
+stolen cycles, so a pass there says the program and the layout are right, not that a cartridge is: the
+cycle-level faults it exists for (the 6502's last or first cycle around a DMA burst read from the wrong
+half, a bank write taking effect a cycle late) show only on hardware, as A1/A7/C4/S1/S2 failures classed
+MARIA-HALF or BANK, and as red on page 2. Nothing it reports in the simulator is a hardware result.
+Every screen keeps its frame-end display interrupt in its first 32 zones, which is all the simulator
+walks (`Bus.MAX_ZONES`).
+
 ## What retail cartridges do with their banks and their RAM
 
 From a survey of seventeen retail cartridges (2026-11-18; the repositories are listed in the
