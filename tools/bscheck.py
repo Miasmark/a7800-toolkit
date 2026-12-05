@@ -2565,6 +2565,7 @@ ta5b:
     LDA $A5A5
     LDA #1
     JSR chk_id
+    JSR a5_ram
     LDA #0
     JMP selb
 A5LO:
@@ -3294,6 +3295,14 @@ def variant_code(v):
     L += not_applicable("B3", 5 if v.low == "bank" else 4)
     a("    JMP after_tests")
     a("nothing:")
+    a("    RTS")
+    a("a5_ram:")                    # A5: with bank RAM, writes to $4000 and $C000 do not select
+    if v.bankram:
+        for val, addr in ((2, "$4000"), (3, "$C000")):
+            a("    LDA #%d" % val)
+            a("    STA %s" % addr)
+            a("    LDA #1")
+            a("    JSR chk_id")
     a("    RTS")
     a("set_range:")
     a("    LDA #$40")
@@ -4046,8 +4055,7 @@ def build(v):
     if 0x8040 + len(wbytes) > 0x8800:
         raise SystemExit("the window code is %d bytes, past $87FF" % len(wbytes))
     imms = [wsym[n + "_i"] + 1 - 0x8000 for n in ("w_sta", "w_inc", "w_dec")]
-    src_id = hashlib.sha256(("\n".join(wsrc) + repr((v.form, v.size, v.quick, v.pal))).encode())
-    lay["buildid"] = int(src_id.hexdigest()[:4], 16)
+    lay["buildid"] = 0
     nm1 = v.n - 1
 
     def bank_bytes(b):
@@ -4061,6 +4069,10 @@ def build(v):
     # own table and signature, so it has none (A2 sums the fixed bank against fchk instead)
     lay["flt"] = [f16(b"".join(bytes(bk[(p - 0x80) * 256:(p - 0x80 + 1) * 256])
                                for p in lay["a1pages"])) for bk in banks] + [0]
+    # the build ID: both sources (the fixed bank's with the ID at 0) and the variant
+    src_id = hashlib.sha256(("\n".join(wsrc) + "\n".join(fixed_source(v, wsym, wbytes, imms, lay))
+                             + repr((v.form, v.size, v.quick, v.pal))).encode())
+    lay["buildid"] = int(src_id.hexdigest()[:4], 16)
     fsrc = expand("\n".join(fixed_source(v, wsym, wbytes, imms, lay)))
     fbytes, fsym = assemble(fsrc)
     assert len(fbytes) == 0x4000, hex(len(fbytes))
@@ -4389,6 +4401,9 @@ def sim_verdict(img_bytes, info, r, w, mram, soak):
     if v.bankram and mram is not None:
         exp = expected_mram(img_bytes)
         diff = [i for i in range(0x4000) if mram[i] != exp[i]]
+        if diff and r["state"] == 3 and len({i >> 6 for i in diff}) == 1 and all(
+                mram[i] == exp[i] ^ 0xFF for i in diff):
+            diff = []           # the soak stopped between wiping one 64-byte stripe and rewriting it
         if diff:
             bad.append("MARIA's RAM: %d bytes not as the tests wrote them (first at $%04X)"
                        % (len(diff), 0x4000 + diff[0]))
