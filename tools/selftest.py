@@ -2022,6 +2022,59 @@ def t_bankset_shared_ram():
         shutil.rmtree(work, True)
     return "one RAM at $4000 for both chips, with a warning; --low bank6 and the spec's forms as before"
 
+def t_bscheck():
+    """tools/bscheck.py's bankset checker cartridge, in its --quick form: the bank-RAM form
+    runs its quick tests, page 2's first pass (every band black, every digit right), the idle
+    wait and all three soak flavours with every status PASS (or VIS/INFO/N/A where that is
+    what the form has) and MARIA's RAM as written; the form without RAM runs to its idle
+    wait the same way. Nothing here is a hardware result."""
+    import bscheck
+    work = tempfile.mkdtemp(prefix="selftest-bscheck-")
+    try:
+        said = []
+        for form, frames, soak in (("6002", 2400, True), ("2002", 1000, False)):
+            v = bscheck.Variant(form, "2x128k", quick=True)
+            img, info = bscheck.build(v)
+            path = os.path.join(work, v.name + ".a78")
+            io.open(path, "wb").write(img)
+            assert img[128:128 + 0x20000] == bytes(x ^ 0xFF for x in img[128 + 0x20000:]), \
+                "MARIA's half is not the CPU's inverted"
+            r, w, bus = bscheck.run_sim(path, frames, info)
+            mram = bytes(bus.mram) if getattr(bus, "mram", None) is not None else None
+            bad = bscheck.sim_verdict(img, info, r, w, mram, soak)
+            import sim
+            bad += sim.rule_break_notes(bus)
+            assert not bad, "%s: %s" % (v.name, "; ".join(bad[:4]))
+            said.append("%s %d page-2 states%s" % (form, len(w.judged),
+                                                    ", soak %d passes" % r["soak_passes"] if soak else ""))
+    finally:
+        shutil.rmtree(work, True)
+    return "all PASS: " + "; ".join(said)
+
+
+def t_bscheck_mutants():
+    """A fault put into the simulator makes the checker fail the test it is for: MARIA
+    reading the CPU's half (page 2's bands), the bank written one too high (A1, A4, A7), CPU
+    RAM reads giving MARIA's RAM (C5, classed MARIA-RAM), every 997th write into MARIA's RAM
+    lost (page 2, and MARIA's RAM), and one byte of a window bank flipped (A1, at its address)."""
+    import bscheck
+    work = tempfile.mkdtemp(prefix="selftest-bscmut-")
+    try:
+        v = bscheck.Variant("6002", "2x128k", quick=True)
+        pick = ("mariacpu", "offbyone", "cramismram", "mramdrop", "romwin")
+        got = []
+        for m in bscheck.mutants(v):
+            if m[0] not in pick:
+                continue
+            ok, seen, missing = bscheck.run_mutant(v, m, work)
+            assert ok, "%s not caught: %s missing (failed: %s)" % (m[0], missing, seen)
+            got.append(m[0])
+        assert len(got) == len(pick), got
+    finally:
+        shutil.rmtree(work, True)
+    return "%d faults, each caught where it should be" % len(got)
+
+
 def t_romscan():
     """romscan.py finds a cartridge's bytes pasted into a tree: a .byte table across lines, a hex
     dump, a hex string, a binary; and passes what only looks like data (an opcode set, a run of
@@ -6050,6 +6103,8 @@ def main():
     r.check("bankset shared RAM", t_bankset_shared_ram)
     r.check("romscan", t_romscan)
     r.check("bankset rules", t_bankset_rules)
+    r.check("bankset checker", t_bscheck)
+    r.check("bankset checker controls", t_bscheck_mutants)
     r.check("pokey chip", t_pokeychip)
     r.check("MCP server", t_mamemcp)
     r.check("BIOS skip", t_bios_skip)
