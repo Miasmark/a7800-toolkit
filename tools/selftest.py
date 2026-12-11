@@ -2046,6 +2046,115 @@ def t_bankset_ram():
     return "bank RAM per chip, CPU writes through $C000, MARIA's half and bank, ROM over POKEY at $4000"
 
 
+
+def t_bankset_shared_ram():
+    """A bankset with the SuperGame RAM bit and no bank RAM (cart type $2006): one 16K of RAM
+    at $4000 that the CPU and MARIA both see, as the openFPGA 7800 core maps it (its cart.sv
+    takes bit 2 as RAM at $4000 whatever else is set, and splits RAM by chip only for bit 14).
+    Not in the BankSet spec, so Cart says so, and `--low bank6` still gives the fork's layout.
+    Karateka's MARIA Edition (v1) is this form: the CPU writes each scene's graphics there
+    and MARIA draws them."""
+    import random
+    import cart as cart_module
+    import sim
+    rng = random.Random(5)
+    work = tempfile.mkdtemp(prefix="selftest-bsshared-")
+    try:
+        body = bytes(rng.randrange(256) for _ in range(0x40000))
+        hdr = bytearray(128)
+        hdr[0] = 1
+        hdr[1:10] = b"ATARI7800"
+        hdr[49:53] = len(body).to_bytes(4, "big")
+        hdr[53], hdr[54] = 0x20, 0x06
+        hdr[55] = 1
+        path = os.path.join(work, "shared.a78")
+        io.open(path, "wb").write(bytes(hdr) + body)
+        c = cart_module.Cart(path)
+        assert c.bankset and c.sharedram and not c.bankram
+        assert c.space_of(0x4000, None) is None, "ROM laid out where the RAM is"
+        assert any("openFPGA" in w for w in c.warnings), c.warnings
+        m = c.for_maria()
+        assert m.space_of(0x4000, None) is None and m.sharedram
+        bus = sim.Bus(c)
+        assert bus.mram is None and bus.mcart is not None
+        bus.write(0x4123, 0x77)                                # the CPU writes the RAM ...
+        assert bus.read(0x4123) == 0x77
+        assert bus.mem(0x4123) == 0x77, "MARIA did not see the CPU's RAM"   # ... MARIA sees it
+        bus.write(0x8000, 3)
+        assert bus.bank == 3 and bus.mem(0x8000) == m.byte("b3", 0x8000), "MARIA's half, bank 3"
+        # a display list in the shared RAM is read like console RAM; one in the ROM is refused
+        assert bus.mem_dl(0x4123) == 0x77 and "dl" not in bus.rule_breaks, bus.rule_breaks
+        assert bus.mem_dl(0x8000) == 0 and bus.rule_breaks["dl"][0] == 1
+        # what the a7800 emulator does with the same header: bank 6 at $4000, no warning
+        f = cart_module.Cart(path, low="bank6")
+        assert not f.sharedram and f.space_of(0x4000, None) is not None
+        assert not any("openFPGA" in w for w in f.warnings)
+        # the spec's forms are unchanged
+        hdr[53], hdr[54] = 0x20, 0x02
+        io.open(path, "wb").write(bytes(hdr) + body)
+        assert not cart_module.Cart(path).sharedram and cart_module.Cart(path).space_of(0x4000, None)
+        hdr[53], hdr[54] = 0x60, 0x06
+        io.open(path, "wb").write(bytes(hdr) + body)
+        b = cart_module.Cart(path)
+        assert b.bankram and not b.sharedram
+    finally:
+        shutil.rmtree(work, True)
+    return "one RAM at $4000 for both chips, with a warning; --low bank6 and the spec's forms as before"
+
+def t_romscan():
+    """romscan.py finds a cartridge's bytes pasted into a tree: a .byte table across lines, a hex
+    dump, a hex string, a binary; and passes what only looks like data (an opcode set, a run of
+    one value). Its --trace lists what a Python script opened outside the tree."""
+    import random
+    import romscan
+    rng = random.Random(11)
+    work = tempfile.mkdtemp(prefix="selftest-romscan-")
+    try:
+        rom = bytes(rng.randrange(256) for _ in range(0x8000))
+        rom = rom[:0x3000] + bytes(64) + rom[0x3040:]           # a stretch of $00s
+        cart = os.path.join(work, "game.bin")
+        io.open(cart, "wb").write(rom)
+        tree = os.path.join(work, "tree")
+        os.makedirs(tree)
+        chunk = rom[0x1234:0x1234 + 24]
+        io.open(os.path.join(tree, "table.asm"), "w").write(
+            "Table:\n" + "".join("    .byte " + ", ".join("$%02X" % b for b in chunk[i:i + 8]) + "  ; row\n"
+                                  for i in range(0, 24, 8)))
+        io.open(os.path.join(tree, "dump.txt"), "w").write(
+            "2000: " + " ".join("%02x" % b for b in rom[0x2000:0x2010]) + "\n")
+        io.open(os.path.join(tree, "blob.py"), "w").write('B = "%s"\n' % rom[0x5000:0x5014].hex())
+        io.open(os.path.join(tree, "data.bin"), "wb").write(bytes(9) + rom[0x7000:0x7020] + bytes(9))
+        io.open(os.path.join(tree, "clean.py"), "w").write(
+            "STORE = {0x81, 0x85, 0x8D, 0x91, 0x95, 0x99, 0x9D, 0x84, 0x8C, 0x94, 0x86, 0x8E}\n"
+            "ZEROS = [" + ", ".join(["0x00"] * 40) + "]\n")
+        index = romscan.Index(romscan.rom_bytes(cart), 16)
+        found = {}
+        for f in sorted(os.listdir(tree)):
+            found[f] = romscan.scan_file(index, os.path.join(tree, f))
+        assert [(k, r) for _, k, r in found["table.asm"]] == [(24, 0x1234)], found["table.asm"]
+        assert [r for _, _, r in found["dump.txt"]] == [0x2000], found["dump.txt"]
+        assert [r for _, _, r in found["blob.py"]] == [0x5000], found["blob.py"]
+        assert [(w, k, r) for w, k, r in found["data.bin"]] == [("offset $9", 32, 0x7000)], found["data.bin"]
+        assert found["clean.py"] == [], found["clean.py"]
+        assert romscan.main([cart, tree]) == 1
+        os.remove(os.path.join(tree, "table.asm"))
+        for f in ("dump.txt", "blob.py", "data.bin"):
+            os.remove(os.path.join(tree, f))
+        assert romscan.main([cart, tree]) == 0
+        # --trace: a "build" that reads the cartridge and a file beside the tree
+        beside = os.path.join(work, "beside.txt")
+        io.open(beside, "w").write("x")
+        script = os.path.join(tree, "build.py")
+        io.open(script, "w").write("open(%r, 'rb').read()\nopen(%r).read()\nopen(%r).read()\n"
+                                   % (cart, beside, os.path.join(tree, "clean.py")))
+        rc, reads, writes = romscan.trace([script], tree)
+        norm = lambda ps: sorted(os.path.normcase(os.path.abspath(p)) for p in ps)
+        assert rc == 0 and norm(reads) == norm([cart, beside]) and not writes, (rc, reads, writes)
+    finally:
+        shutil.rmtree(work, True)
+    return "a table across lines, a dump, a hex string and a binary found; opcode sets and zeros not; --trace"
+
+
 def t_bankset_rules():
     """The two things the Bankset spec rules out for a bank-RAM cartridge are refused as the
     a7800 port of MAME refuses them, and said so: a display list in the cartridge, RAM or ROM
@@ -3226,6 +3335,258 @@ def t_dynamic():
         % len(f["executed_banks"])
 
 
+def t_dynamic_spaces():
+    """dyn.py takes only what lies in the cartridge from a log, named as the cartridge
+    names it: code that ran from RAM (`ram:`) is left out and said so, where it used to
+    stop the disassembler; a flat cartridge's addresses under bank names (exectrace.lua's
+    SuperGame defaults: `b0:`, `f7:`) are read as `rom`."""
+    import dyn
+    synth = _synth()
+    data, f = synth.build()
+    d = tempfile.mkdtemp(prefix="dynsp-")
+    rom = os.path.join(d, "s.a78")
+    io.open(rom, "wb").write(data)
+    ann = os.path.join(d, "a.json")
+    run_tool("init.py", rom, "-o", ann)
+    log = os.path.join(d, "exectrace.log")
+    io.open(log, "w", encoding="utf-8").write("\n".join(
+        ["X f7:%04X" % f["reset"], "X ram:1D30", "X ram:1D32", "J ram:1DEA f7:%04X" % f["handler_a"],
+         "J f7:C0E2 ram:1D30", "S ram:1D40 3 x2"]) + "\n")
+    out = run_tool("dyn.py", rom, log, "-c", ann)
+    assert "Traceback" not in out and "failed" not in out, out
+    assert "`ram` left out" in out and "code run from RAM" in out, out
+    new = json.load(io.open(ann, encoding="utf-8"))
+    assert "f7:%04X" % f["handler_a"] in new["entries"], new["entries"]
+    assert not any(e.startswith("ram") for e in new["entries"]), new["entries"]
+    assert not any(k.startswith("ram") for k in new.get("banksw", {})), new["banksw"]
+    src = os.path.join(d, "src")
+    run_tool("disasm.py", rom, "-c", ann, "-o", src)
+    assert "PASSED" in run_tool("verify.py", rom, "-d", src)
+    # a flat 32K cartridge: reset at $F000 (a JMP to itself), a routine at $F010 only a
+    # RAM vector reaches; the log names them as a SuperGame's banks
+    body = bytearray([0xFF]) * 0x8000
+    body[0x7000:0x7003] = bytes([0x4C, 0x00, 0xF0])
+    body[0x7010:0x7012] = bytes([0xEA, 0x40])
+    body[0x7FFA:0x8000] = bytes([0x10, 0xF0, 0x00, 0xF0, 0x10, 0xF0])
+    head = bytearray(synth.header(len(body), "Flat32"))
+    head[53:55] = b"\x00\x00"                       # no mapper bits: a flat cartridge
+    flat = os.path.join(d, "flat.a78")
+    io.open(flat, "wb").write(bytes(head) + bytes(body))
+    import cart as cartlib
+    assert cartlib.Cart(flat).spaces() == ["rom"], cartlib.Cart(flat).spaces()
+    parsed = dyn.parse_log("X f7:F000\nX b0:8000\nJ f7:F000 f7:F010\nX f7:F010\n")
+    doc, lines = dyn.apply(flat, {}, parsed, "exectrace.log")
+    assert doc is not None, lines
+    assert any("flat: read as `rom`" in l for l in lines), lines
+    assert "rom:F010" in doc["entries"], doc["entries"]
+    assert set(parsed["x"]) == {"rom"}, parsed["x"]
+    return "RAM code left out and reported; a flat cartridge's bank names read as rom"
+
+
+def t_rts_dispatch():
+    """The tracer follows the RTS trick (`LDA tbl_hi,X / PHA / LDA tbl_lo,X / PHA / RTS`: the
+    address less one pushed and returned to), with the table interleaved or in two halves,
+    as it follows a `JMP (zp)` table."""
+    import disasm
+    synth = _synth()
+    body = bytearray([0xFF]) * 0x8000
+
+    def put(addr, *bs):
+        body[addr - 0x8000:addr - 0x8000 + len(bs)] = bytes(bs)
+
+    put(0xF000, 0x20, 0x60, 0xF0)                        # JSR $F060
+    put(0xF003, 0xA2, 0x00, 0xBD, 0x21, 0xF0, 0x48,      # LDX #0 / LDA $F021,X / PHA
+        0xBD, 0x20, 0xF0, 0x48, 0x60)                    # LDA $F020,X / PHA / RTS
+    put(0xF020, 0x3F, 0xF0, 0x4F, 0xF0)                  # words, each a handler less one
+    put(0xF060, 0xA2, 0x00, 0xBD, 0xA0, 0xF0, 0x48,      # the same, the table in two halves
+        0xBD, 0x90, 0xF0, 0x48, 0x60)
+    put(0xF090, 0xBF, 0xCF)                              # the low bytes
+    put(0xF0A0, 0xF0, 0xF0)                              # the high bytes
+    for h in (0xF040, 0xF050, 0xF0C0, 0xF0D0):
+        put(h, 0xEA, 0xEA, 0xEA, 0xEA, 0x60)
+    put(0xFFFA, 0x00, 0xF0, 0x00, 0xF0, 0x00, 0xF0)
+    head = bytearray(synth.header(len(body), "RtsTrick"))
+    head[53:55] = b"\x00\x00"                             # no mapper bits: a flat cartridge
+    d = tempfile.mkdtemp(prefix="rts-")
+    rom = os.path.join(d, "r.a78")
+    io.open(rom, "wb").write(bytes(head) + bytes(body))
+    an, _g, _w, _v = disasm.analyse(disasm.Cart(rom), disasm.Config(data={}))
+    for h in (0xF040, 0xF050, 0xF0C0, 0xF0D0):
+        assert ("rom", h) in an.code, "handler $%04X not reached" % h
+    assert ("rom", 0xF001) not in an.code and ("rom", 0xF0E0) not in an.code
+    ann = os.path.join(d, "a.json")
+    run_tool("init.py", rom, "-o", ann)
+    src = os.path.join(d, "src")
+    run_tool("disasm.py", rom, "-c", ann, "-o", src)
+    assert "PASSED" in run_tool("verify.py", rom, "-d", src)
+    return "four handlers behind two RTS-trick tables reached (interleaved, and in two halves)"
+
+
+def t_texttokens():
+    """texttokens.py: the strings it packs come back letter for letter from its own 6502
+    routine, assembled by asm.py and run in the simulator's CPU; pairs and longer runs are
+    both chosen; the bytes are fewer than a byte a letter."""
+    import asm
+    import sim
+    import texttokens
+    text = """GREET: THE STATION IS OPEN TO TRADERS. THE DOCK IS CLEAR.
+THE STATION IS CLOSED. THE DOCK IS FULL, TRADER.
+PAY THE DOCK FEE AT THE STATION OFFICE.
+THE PIRATES RAID THE TRADERS NEAR THE STATION.
+TRADERS PAY THE PIRATES OR FIGHT THE PIRATES.
+ONE: A
+LAST: THE TRADERS AND THE PIRATES AND THE STATION."""
+    d = tempfile.mkdtemp(prefix="tok-")
+    src, out = os.path.join(d, "s.txt"), os.path.join(d, "t.asm")
+    io.open(src, "w", encoding="utf-8").write(text + "\n")
+    said = run_tool("texttokens.py", src, "-o", out, "--report")
+    assert "Traceback" not in said and "wrote" in said, said
+    rows = texttokens.read_strings(text)
+    assert [l for l, _s in rows][:2] == ["GREET", None] and rows[-2] == ("ONE", "A"), rows
+    lines = ["TKSRC = $40", "TKDST = $42", "TKTMP = $44", "    .org $8000"]
+    lines += io.open(out, encoding="utf-8").read().split("\n")
+    a = asm.Assembler()
+    code = bytes(a.assemble(lines))
+
+    class Bus(object):
+        def __init__(self):
+            self.mem = bytearray(0x10000)
+            self.mem[0x8000:0x8000 + len(code)] = code
+            self.mram = None                     # (no cartridge RAM for sim.CPU to watch)
+
+        def read(self, addr):
+            return self.mem[addr & 0xFFFF]
+
+        def write(self, addr, v):
+            assert (addr & 0xFFFF) < 0x8000, "a store into the ROM at $%04X" % addr
+            self.mem[addr & 0xFFFF] = v & 0xFF
+
+    bus = Bus()
+    cpu = sim.CPU(bus)
+    plain = coded = 0
+    for k, (label, s) in enumerate(rows):
+        at = a.sym[label or "TKS%d" % k]
+        want = [ord(c) - 32 for c in s]
+        n = 0
+        while bus.mem[at + n] != 0xFF:
+            n += 1
+        plain, coded = plain + len(want), coded + n
+        for i in range(0x1800, 0x1900):
+            bus.mem[i] = 0xEE
+        bus.mem[0x40:0x44] = bytes([at & 0xFF, at >> 8, 0x00, 0x18])
+        cpu.s = 0xFD
+        cpu.push(0xFF)
+        cpu.push(0xEF)                           # (RTS comes back to $FFF0)
+        cpu.pc = a.sym["tk_print"]
+        steps = 0
+        while cpu.pc != 0xFFF0:
+            cpu.step()
+            steps += 1
+            assert steps < 20000, "tk_print ran away on %r" % s
+        got = list(bus.mem[0x1800:0x1800 + len(want)])
+        assert got == want, (s, got, want)
+        assert bus.mem[0x1800 + len(want)] == 0xEE, "wrote past the string's end: %r" % s
+        assert bus.mem[0x42] | (bus.mem[0x43] << 8) == 0x1800 + len(want), "TKDST not left after the last letter"
+    tk = texttokens.Tokens(lambda s: [ord(c) - 32 for c in s])
+    for _l, s in rows:
+        tk.collect(s)
+    tk.build()
+    assert tk.pairs and tk.longs, (tk.pairs, tk.longs)
+    p, c, t = tk.saved()
+    assert (p, c) == (plain, coded) and c + t < p, (p, c, t)
+    return "%d strings: %d letters in %d bytes and %d of tables; printed right by the 6502 routine" % (
+        len(rows), p, c, t)
+
+
+def t_pack():
+    """pack.py: both formats come back byte for byte, in Python and from their own 6502
+    unpackers (assembled by asm.py, run in the simulator's CPU), on empty data, mostly
+    zeros, noise, runs and repeats longer than a token holds, a repeat that overlaps itself
+    and ones from far back; nothing is written past the end, and pk_runs never reads what
+    it wrote (so it can fill MARIA's RAM through a BankSet cart's bank-RAM window)."""
+    import random
+    import asm
+    import sim
+    import pack
+    rnd = random.Random(7800)
+    sprite = bytearray(2048)                       # a sprite block: mostly empty columns
+    for c in range(0, 2048, 29):
+        for k in range(rnd.randint(0, 4)):
+            sprite[(c + k * 256) % 2048] = rnd.randint(1, 255)
+    noise = bytes(rnd.randint(0, 255) for _ in range(700))
+    word = bytes(rnd.randint(1, 255) for _ in range(40))
+    sets = [
+        ("empty", b""),
+        ("one", b"\x05"),
+        ("sprite", bytes(sprite)),
+        ("noise", noise),
+        ("long runs", bytes(300) + b"\x11" * 300 + bytes(5) + b"\x22\x00\x23" * 50),
+        ("far repeats", word + noise[:600] + word + bytes(3000) + word * 4),
+        ("squares", bytes((v * v) & 0xFF for v in range(256)) + bytes((v * v) >> 8 for v in range(256))),
+    ]
+    code, entry = {}, {}
+    for f in ("runs", "lz"):
+        a = asm.Assembler()
+        code[f] = bytes(a.assemble(["PKSRC = $40", "PKDST = $42", "PKREF = $44", "    .org $E000"]
+                                   + pack.UNPACKER[f].split("\n")))
+        entry[f] = a.sym["pk_" + f]
+    DST, SRC = 0x1000, 0x8000
+
+    class Bus(object):
+        def __init__(self, f, packed, n):
+            self.mem = bytearray(0x10000)
+            self.mem[SRC:SRC + len(packed)] = packed
+            self.mem[0xE000:0xE000 + len(code[f])] = code[f]
+            self.mram = None                     # (no cartridge RAM for sim.CPU to watch)
+            self.n, self.f, self.written, self.readback = n, f, set(), 0
+
+        def read(self, addr):
+            addr &= 0xFFFF
+            if addr in self.written:
+                self.readback += 1
+            return self.mem[addr]
+
+        def write(self, addr, v):
+            addr &= 0xFFFF
+            assert addr < 0x200 or DST <= addr < DST + self.n, \
+                "pk_%s wrote $%04X, outside the output" % (self.f, addr)
+            if addr >= 0x200:
+                self.written.add(addr)
+            self.mem[addr] = v & 0xFF
+
+    rows = []
+    for name, data in sets:
+        sizes = []
+        for f in ("runs", "lz"):
+            packed = pack.PACKERS[f](data)
+            assert pack.UNPACK[f](packed) == data, (f, name)
+            bus = Bus(f, packed, len(data))
+            cpu = sim.CPU(bus)
+            bus.mem[0x40:0x44] = bytes([SRC & 0xFF, SRC >> 8, DST & 0xFF, DST >> 8])
+            cpu.s = 0xFD
+            cpu.push(0xFF)
+            cpu.push(0xEF)                           # (RTS comes back to $FFF0)
+            cpu.pc = entry[f]
+            c0, steps = cpu.cycles, 0
+            while cpu.pc != 0xFFF0:
+                cpu.step()
+                steps += 1
+                assert steps < 400000, "pk_%s ran away on %s" % (f, name)
+            assert bytes(bus.mem[DST:DST + len(data)]) == data, (f, name)
+            assert bus.mem[0x42] | bus.mem[0x43] << 8 == DST + len(data), "%s: DST not after the end" % f
+            assert bus.mem[0x40] | bus.mem[0x41] << 8 == SRC + len(packed) - 1, "%s: SRC not at the end" % f
+            if f == "runs":
+                assert bus.readback == 0, "pk_runs read back what it wrote (%s)" % name
+            sizes.append((len(packed), cpu.cycles - c0))
+        rows.append((name, len(data), sizes))
+    got = dict((n, z) for n, _l, z in rows)
+    assert got["sprite"][0][0] < 2048 * 0.6 and got["sprite"][1][0] < 2048 * 0.6, got["sprite"]
+    assert got["noise"][0][0] <= len(noise) + len(noise) // 127 + 2, got["noise"]
+    return "; ".join("%s %d -> runs %d (%d cycles), lz %d (%d cycles)" % (
+        n, l, z[0][0], z[0][1], z[1][0], z[1][1]) for n, l, z in rows) + \
+        "; unpackers %d and %d bytes" % (len(code["runs"]), len(code["lz"]))
+
+
 def t_firstlook_static():
     """firstlook's static half names what the cartridge is, with no MAME."""
     import firstlook
@@ -3411,7 +3772,7 @@ def t_probes_mame(rom):
     out = run("reclength.lua", 60,
               ["-input_directory", os.path.join(work, "rec"),
                "-playback", "t.inp", "-exit_after_playback"])
-    m = re.search(r"recording length: (\d+) frames\n", out)
+    m = re.search(r"recording length: (\d+) frames\r?\n", out)      # (\r\n on Windows)
     assert m and 175 <= int(m.group(1)) <= 185 and "CAP" not in out, out[-300:]
     # the banked synthetic cartridge: every fact it was built with, observed
     synth = _synth()
@@ -5705,6 +6066,228 @@ def synthetic_cart(root):
     return path if r.returncode == 0 and os.path.exists(path) else None
 
 
+
+def _midi_file(path, tracks, div=480, bpm=120):
+    """A format-1 MIDI file: `tracks` is [[(start_tick, end_tick, note)]]."""
+    import struct
+
+    def vlq(n):
+        out = [n & 0x7F]
+        n >>= 7
+        while n:
+            out.append((n & 0x7F) | 0x80)
+            n >>= 7
+        return bytes(reversed(out))
+
+    tempo = int(round(60e6 / bpm))
+    body0 = vlq(0) + bytes([0xFF, 0x51, 3]) + tempo.to_bytes(3, "big") + vlq(0) + bytes([0xFF, 0x2F, 0])
+    chunks = [b"MTrk" + struct.pack(">I", len(body0)) + body0]
+    for notes in tracks:
+        evs = []
+        for a, b, n in notes:
+            evs.append((a, 1, bytes([0x90, n, 100])))
+            evs.append((b, 0, bytes([0x80, n, 0])))
+        evs.sort(key=lambda e: (e[0], e[1]))
+        body, t = b"", 0
+        for tick, _k, data in evs:
+            body += vlq(tick - t) + data
+            t = tick
+        body += vlq(0) + bytes([0xFF, 0x2F, 0])
+        chunks.append(b"MTrk" + struct.pack(">I", len(body)) + body)
+    with open(path, "wb") as f:
+        f.write(b"MThd" + struct.pack(">IHHh", 6, 1, len(chunks), div) + b"".join(chunks))
+
+
+def t_pokey_tone():
+    """Pitch for the poly distortions: distortion 6 (the 4-bit poly, the classic bass)
+    repeats every 15, 5 or 3 ticks depending on AUDF, or not at all; measured from the
+    rendered audio, A1 is AUDF $4C (period 15) and B1 $CE (period 5)."""
+    import tracker as T
+    for f in (0, 17, 100, 255):
+        if abs(T.pokey_tone(0, 5, f) - T.pokey_frequency(0, f)) > 1e-9:
+            raise AssertionError("pure tone at AUDF %d is not the formula" % f)
+    rate = T.pokey_rate(0, [0x4C, 0, 0, 0], 0)
+    if abs(T.pokey_tone(0, 6, 0x4C) - rate / 15) > 1e-6 or T.pokey_tone_period(0, 6, 0x4C) != 15:
+        raise AssertionError("distortion 6 at $4C is not a period-15 pattern")
+    if T.pokey_tone_period(0, 6, 0xCE) != 5:
+        raise AssertionError("distortion 6 at $CE is not a period-5 pattern")
+    # 28 * (AUDF+1) a multiple of 15: the poly is sampled at the same place every tick
+    if T.pokey_tone(0, 6, 14) is not None:
+        raise AssertionError("distortion 6 at AUDF 14 should be silent (a constant level)")
+    if T.pokey_tone(0, 0, 100) is not None or T.pokey_tone(0, 4, 100) is not None:
+        raise AssertionError("the 17-bit noise was given a pitch")
+    if T.pokey_best_audf(0, 33, dist=6)[0] != 0x4C or \
+            T.pokey_best_audf(0, 35, dist=6, period=5)[0] != 0xCE:
+        raise AssertionError("best AUDF by distortion and period disagrees with the measurement")
+    f, c = T.pokey_best_audf(0, 33, dist=6, period=3)
+    if f is not None and abs(c) < 100:
+        raise AssertionError("period 3 cannot reach A1 on 64 kHz, but was given it")
+    return "distortion 6: $4C A1 period 15, $CE B1 period 5, AUDF 14 silent"
+
+
+class _LogBus(object):
+    def __init__(self):
+        self.mem = bytearray(0x10000)
+        self.mram = None
+        self.writes = []
+
+    def read(self, a):
+        return self.mem[a & 0xFFFF]
+
+    def write(self, a, v):
+        self.writes.append((a & 0xFFFF, v & 0xFF))
+        self.mem[a & 0xFFFF] = v & 0xFF
+
+
+def _run_6502(code, org, sym):
+    import sim
+    bus = _LogBus()
+    bus.mem[org:org + len(code)] = code
+    bus.mem[0xFFFC], bus.mem[0xFFFD] = org & 0xFF, org >> 8
+    cpu = sim.CPU(bus)
+
+    def call(name, a=0):
+        ret = 0xFFF0 - 1
+        cpu.push(ret >> 8)
+        cpu.push(ret & 0xFF)
+        cpu.a, cpu.pc = a, sym[name]
+        for _ in range(50000):
+            if cpu.pc == 0xFFF0:
+                return
+            cpu.step()
+        raise AssertionError("%s ran away at $%04X" % (name, cpu.pc))
+    return bus, call
+
+
+def t_minimal_players():
+    """tracker.py export: both players walk a pointer, so a song is not cut at 256
+    bytes (28 POKEY rows, 42 TIA rows) and wrapped; the POKEY end is a whole row (its
+    end mark is read from the AUDCTL slot); --label reaches the player."""
+    import asm
+    import tracker as T
+    for chip, regs, stride in (("pokey", list(range(0x4000, 0x4008)), 8),
+                               ("tia", [0x15, 0x17, 0x19, 0x16, 0x18, 0x1A], 6)):
+        song = T.Song(chip=chip, region="ntsc")
+        n = 300
+        for i in range(n):
+            if chip == "pokey":
+                song.add([(5, (i + 7 * c) & 0xFF, (i + c) % 16) for c in range(4)])
+            else:
+                song.add([(4 + c, (i + c) % 32, (i + 3 * c) % 16) for c in range(2)])
+        src = ".org $8000\nsong_ptr = $80\n" + T.export_asm(song, label="Tune")
+        a = asm.Assembler()
+        code = bytes(a.assemble(src.split("\n")))
+        bus, call = _run_6502(code, 0x8000, a.sym)
+        call("PlayInit")
+        for i in range(n):
+            bus.writes = []
+            call("PlayTick")
+            got = dict((ad, v) for ad, v in bus.writes if ad in regs)
+            st = list(song.states())[i]
+            if chip == "pokey":
+                want = {}
+                for c in range(4):
+                    want[0x4000 + 2 * c] = st[c][1]
+                    want[0x4001 + 2 * c] = song.audc_byte(st[c])
+            else:
+                want = {}
+                for c, (ac, fa, vo) in ((0, st[0]), (1, st[1])):
+                    want[[0x15, 0x16][c]] = ac
+                    want[[0x17, 0x18][c]] = fa
+                    want[[0x19, 0x1A][c]] = vo
+            if got != want:
+                raise AssertionError("%s row %d: the player wrote %s, the song says %s"
+                                     % (chip, i, got, want))
+        bus.writes = []
+        call("PlayTick")
+        stopped = [v for ad, v in bus.writes if ad in regs]
+        if not stopped or any(stopped):
+            raise AssertionError("%s: the song's end did not silence it" % chip)
+    return "POKEY and TIA: 300 rows each played in the simulator, then the end"
+
+
+def t_pokeymusic():
+    """MIDI parts to patterns, data and a player: shared patterns stored once, ties
+    across a pattern's end, a lead and a distortion-6 bass, and the 6502 player run in
+    the simulator writing what the model writes, every frame; the mute bit lends a
+    channel out; a prefix other than MU assembles."""
+    import json
+    import pokeymusic as PM
+    import tracker as T
+    tmp = tempfile.mkdtemp(prefix="selftest-pm-")
+    q = 120                               # a sixteenth at 480 ticks a quarter
+    bar = []
+    for k, n in enumerate((60, 64, 67, 72)):
+        bar.append((k * 4 * q, k * 4 * q + 3 * q, n))
+    lead = bar + [(a + 16 * q, b + 16 * q, n) for a, b, n in bar]        # bar 2 = bar 1
+    lead += [(46 * q, 52 * q, 74), (49 * q, 51 * q, 76)]                  # a tie, an overlap
+    bass = [(k * 2 * q, k * 2 * q + q, (33, 40)[k % 2]) for k in range(24)]
+    _midi_file(os.path.join(tmp, "lead.mid"), [lead])
+    _midi_file(os.path.join(tmp, "bass.mid"), [bass])
+    doc = {"player": {"prefix": "ZQ", "zp": "$F0", "ram": "$2400", "channels": [2, 4]},
+           "instruments": {"lead": {"dist": 5, "volume": [12, 10, 8, 6]},
+                           "bass": {"dist": 6, "volume": [9, 8]}},
+           "songs": [{"name": "t", "voices": [
+               {"channel": 2, "file": "lead.mid", "instrument": "lead"},
+               {"channel": 4, "file": "bass.mid", "instrument": "bass"}]}]}
+    path = os.path.join(tmp, "m.json")
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    mus = PM.compile_music(PM.load(path))
+    s = mus["songs"][0]
+    if s["grid"] != 16 or s["bar"] != 16:
+        raise AssertionError("grid %d, bar %d: expected sixteenths, 16 rows a bar"
+                             % (s["grid"], s["bar"]))
+    lead_orders = s["voices"][0]["orders"]
+    if lead_orders[0] != lead_orders[1]:
+        raise AssertionError("two identical bars were stored as two patterns")
+    if not any(b & 0xC0 == 0x40 for b in mus["patterns"][lead_orders[3]][:-1]):
+        raise AssertionError("the note across the bar line was not carried as a tie")
+    n, bad, worst = PM.check(mus, frames=600)
+    if bad:
+        raise AssertionError(bad)
+    # the player's own bytes, rendered
+    PM_trk = PM.to_song(mus, 0, 300)
+    T.render(PM_trk, os.path.join(tmp, "m.wav"))
+    # the mute bit: voice 0 (channel 2) lent out, channel 4 still played
+    import asm
+    a = asm.Assembler()
+    code = bytes(a.assemble((".org $8000\n" + PM.asm(mus)).split("\n")))
+    bus, call = _run_6502(code, 0x8000, a.sym)
+    call("ZQ_START", 0)
+    bus.mem[a.sym["ZQ_MUTE"]] = 1
+    seen = set()
+    for _ in range(120):
+        bus.writes = []
+        call("ZQ_TICK")
+        seen.update(ad for ad, _v in bus.writes if 0x4000 <= ad < 0x4008)
+    if seen & {0x4002, 0x4003} or not seen & {0x4006, 0x4007}:
+        raise AssertionError("with the mute bit set the player wrote %s"
+                             % sorted("$%04X" % x for x in seen))
+    return "%d frames identical to the model (worst %d cycles); patterns shared; mute works" \
+        % (n, worst)
+
+
+def t_import_parts():
+    """tracker.py import --part: a file per voice, each with its own distortion."""
+    tmp = tempfile.mkdtemp(prefix="selftest-parts-")
+    _midi_file(os.path.join(tmp, "a.mid"), [[(0, 480, 64), (480, 960, 67)]])
+    _midi_file(os.path.join(tmp, "b.mid"), [[(0, 960, 33)]])
+    out = os.path.join(tmp, "ab.trk")
+    p = subprocess.run([sys.executable, os.path.join(HERE, "tracker.py"), "import",
+                        "--chip", "pokey", "--part", os.path.join(tmp, "a.mid"),
+                        "--part", os.path.join(tmp, "b.mid") + ",dist=6,period=15",
+                        "-o", out], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if p.returncode != 0:
+        raise AssertionError(p.stdout.decode(errors="replace"))
+    import tracker as T
+    song = T.load(out)
+    first = list(song.states())[1]
+    if first[0][0] != 5 or first[1][0] != 6 or first[1][1] != 0x4C:
+        raise AssertionError("voices came out as %s" % (first[:2],))
+    return "two files into two voices; the bass in distortion 6 at $4C (A1)"
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__.strip().split("\n")[0],
@@ -5743,6 +6326,10 @@ def main():
     r.check("two POKEYs", t_dualpokey)
     r.check("tracker UI", t_trackeredit)
     r.check("midi import", t_midi)
+    r.check("POKEY poly pitch", t_pokey_tone)
+    r.check("minimal players", t_minimal_players)
+    r.check("pokeymusic", t_pokeymusic)
+    r.check("import --part", t_import_parts)
     r.check("format guesser", t_explore)
     r.check("browser page scripts", t_browser_js)
     r.check("click handlers", t_handler_attributes)
@@ -5786,6 +6373,8 @@ def main():
     r.check("bankset round trip", t_bankset_roundtrip)
     r.check("bankset vs a7800 source", t_bankset_fork_model)
     r.check("bankset RAM", t_bankset_ram)
+    r.check("bankset shared RAM", t_bankset_shared_ram)
+    r.check("romscan", t_romscan)
     r.check("bankset rules", t_bankset_rules)
     r.check("pokey chip", t_pokeychip)
     r.check("MCP server", t_mamemcp)
@@ -5814,6 +6403,10 @@ def main():
     r.check("address spellings", t_addresses)
     r.check("profile mapping", t_pcmap)
     r.check("dynamic annotations", t_dynamic)
+    r.check("dynamic annotations: RAM code, flat carts", t_dynamic_spaces)
+    r.check("RTS-trick tables", t_rts_dispatch)
+    r.check("text tokens", t_texttokens)
+    r.check("packed data", t_pack)
     r.check("first look (static)", t_firstlook_static)
 
     print("")

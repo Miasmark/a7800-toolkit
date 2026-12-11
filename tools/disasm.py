@@ -48,7 +48,8 @@ class Cart(cart.Cart):
 # ------------------------------------------------------------------ analysis
 CLOBBER_ON_JSR = True        # registers are unknown after a JSR (False: the old behaviour)
 AUTO_RAM_VECTORS = True      # every JMP (RAM) operand is a vector worth following
-AUTO_DISPATCH = True         # `LDA tbl,X / STA zp / LDA tbl2,X / STA zp+1 / JMP (zp)` tables
+AUTO_DISPATCH = True         # `LDA tbl,X / STA zp / LDA tbl2,X / STA zp+1 / JMP (zp)` tables,
+                             # and `LDA hi,X / PHA / LDA lo,X / PHA / RTS` ones (scan_dispatch)
 
 
 class Analyzer:
@@ -372,17 +373,62 @@ class Analyzer:
         return None
 
     def scan_dispatch(self, limit=96):
-        """Targets of table-driven `JMP (zp)` dispatch.
+        """Targets of table-driven dispatch, in its two shapes.
 
-        The shape is a pointer in zero page loaded from a table and jumped through:
+        A pointer in zero page loaded from a table and jumped through:
 
             LDA tbl_lo,X ; STA zp ; LDA tbl_hi,X ; STA zp+1 ; JMP (zp)
 
-        (the table may also be interleaved, `tbl` and `tbl+1`). The table is read from the
+        and the RTS trick, the address less one pushed high byte first and returned to:
+
+            LDA tbl_hi,X ; PHA ; LDA tbl_lo,X ; PHA ; RTS
+
+        (either table may also be interleaved, `tbl` and `tbl+1`). The table is read from the
         ROM, entry by entry, for as long as each entry points at plausible code (documented
         opcodes, no BRK) in the ROM. Its extent is not known from the code, so it ends at the
         first entry that is not plausible. Returns [(space, target, site)]."""
         found = []
+        # the RTS trick: the five instructions exactly, nothing between them. A table in two
+        # halves is read up to the distance between the halves (256 at most: Planet
+        # Smashers' zone placers are a table of 256); an interleaved one up to `limit` words
+        for (space, addr), (mn, mode, operand, n) in sorted(self.insn.items()):
+            if mn != "RTS":
+                continue
+            srcs, cur = [], addr                    # the low byte's table, then the high's
+            for want in ("PHA", "LDA", "PHA", "LDA"):
+                prev = self._before(space, cur)
+                if prev is None:
+                    break
+                pmn, pmode, pop, _pn = self.insn[prev]
+                if pmn != want or (want == "LDA" and (pmode not in ("abx", "aby") or pop is None)):
+                    break
+                if want == "LDA":
+                    srcs.append(pop)
+                cur = prev[1]
+            if len(srcs) != 2:
+                continue
+            lo_src, hi_src = srcs
+            lsp = self.target_space(space, lo_src, None)
+            hsp = self.target_space(space, hi_src, None)
+            if not lsp or not hsp or lo_src < 0x4000 or hi_src < 0x4000:
+                continue
+            interleaved = hi_src == lo_src + 1
+            for i in range(limit if interleaved else min(256, abs(hi_src - lo_src))):
+                try:
+                    if interleaved:
+                        lo = self.cart.byte(lsp, lo_src + 2 * i)
+                        hi = self.cart.byte(lsp, lo_src + 2 * i + 1)
+                    else:
+                        lo = self.cart.byte(lsp, lo_src + i)
+                        hi = self.cart.byte(hsp, hi_src + i)
+                except Exception:                                # noqa: BLE001
+                    break
+                tgt = ((lo | (hi << 8)) + 1) & 0xFFFF
+                tspace = self.target_space(space, tgt, None)
+                if tgt < 0x4000 or not tspace or not self.cart.in_space(tspace, tgt) \
+                        or not self._plausible(tspace, tgt):
+                    break
+                found.append((tspace, tgt, (space, addr)))
         for (space, addr), (mn, mode, operand, n) in sorted(self.insn.items()):
             if not (mn == "JMP" and mode == "ind" and operand is not None and operand < 0x100):
                 continue
@@ -544,6 +590,12 @@ class Emitter:
             return self.note(src[0], a7800.sym_for(tgt, ct, write), tgt)
         # hardware register?
         hw = a7800.HW.get(tgt)
+        # $01 is INPTCTRL only until the cartridge locks it; a store to it
+        # anywhere else reaches the TIA's VBLANK (see find_lock_writes)
+        if (hw and (tgt & 0xFF) in a7800.TIA_LOCKED and mn in m6502.STORES
+                and getattr(self.an, "lock_found", False)
+                and src not in self.an.inptctrl_writes):
+            hw = a7800.TIA_LOCKED[tgt & 0xFF] + hw[len(a7800.TIA[tgt & 0xFF]):]
         if hw and tgt < 0x0400:
             return self.note(src[0], hw, tgt)
         if tgt in self.cfg.ram:
@@ -817,6 +869,54 @@ class Emitter:
         return end
 
 
+def find_lock_writes(an, cart, res, limit=64):
+    """Find the reset code's INPTCTRL writes, up to and including the lock.
+
+    INPTCTRL answers at $01 only until a write sets its lock bit (bit 0); after
+    that a store to $01 reaches the TIA, where $01 is VBLANK. A cartridge locks
+    it in its first few instructions after RESET (`LDA #$17 / STA $01`), so walk
+    straight on from the reset vector, following JMPs and keeping the immediates
+    loaded into A, X and Y, until a store to $01 locks it. Sets
+    `an.inptctrl_writes` (the locations of the stores to $01 on the way, the
+    lock included) and `an.lock_found`. If the walk meets a branch, a call or a
+    return first, or stores a value it cannot see, nothing is found and every
+    store keeps the name INPTCTRL, as before.
+    """
+    an.inptctrl_writes, an.lock_found = set(), False
+    sp = cart.space_of(res, None)
+    if not sp:
+        return
+    loc = (sp, res)
+    regs = {"A": None, "X": None, "Y": None}
+    keep = {"SEI", "CLD", "CLI", "SED", "CLC", "SEC", "CLV", "NOP", "TXS",
+            "STA", "STX", "STY"}
+    for _ in range(limit):
+        ins = an.insn.get(loc)
+        if ins is None:
+            return
+        mn, mode, operand, length = ins
+        if mn in ("LDA", "LDX", "LDY") and mode == "imm":
+            regs[mn[2]] = operand
+        elif mn in ("STA", "STX", "STY") and mode in ("zp", "abs") \
+                and operand in (0x01, 0x0101, 0x0201):
+            an.inptctrl_writes.add(loc)
+            v = regs[mn[2]]
+            if v is None:
+                return
+            if v & 1:
+                an.lock_found = True
+                return
+        elif mn == "JMP" and mode == "abs":
+            nsp = cart.space_of(operand, None)
+            if not nsp:
+                return
+            loc = (nsp, operand)
+            continue
+        elif mn not in keep:
+            return
+        loc = (loc[0], loc[1] + length)
+
+
 # ----------------------------------------------------------------------- main
 def analyse(cart, cfg):
     """Trace a cartridge from its vectors and the config's entries.
@@ -901,6 +1001,7 @@ def analyse(cart, cfg):
                 an.mark((sp, tgt), "sub")
             an.run(new)
     an.name_all()
+    find_lock_writes(an, cart, res)
     for name, v in (("NMI", nmi), ("RESET", res), ("IRQ", irq)):
         sp = cart.space_of(v, None)
         if sp:

@@ -110,8 +110,11 @@ emulator section is worth reading before you write any probe.
 | `midi.py` | Reads a Standard MIDI File: tracks, names, note ranges, polyphony and timing. Handles running status and tempo changes, which is where naive parsers quietly lose notes. |
 | `trackeredit.py` | The tracker itself: a grid in the browser where you type notes, hear them and save. Imports a MIDI track straight into one voice, leaving the rest of the song alone. Backed by the same renderer that exports, so there is only one sound model. |
 | `pokeychip.py` | **POKEY as the 6502 sees it** -- what `sim.py` answers when a program reads or writes the chip: SKCTL reset, RANDOM from the chip's own XNOR-fed tables (poly17, or poly9 with AUDCTL bit 7), timers 1, 2 and 4 and IRQST with their real periods (`AUDF+4` on the 1.79 MHz clock, `AUDF16+7` joined). Checked against the a7800 fork: RANDOM samples and timer counts agree to the integer (`t_pokeychip`, `probes/pokey-irqcart.py`). It does not deliver the interrupt (neither emulator does) and says so when a program relies on it. |
-| `tracker.py` | Sound, for the TIA and for cartridge POKEY: a note table showing what each chip can and cannot play, a text song format, WAV rendering, capture from a running game, MIDI import, and 6502 export with a player. |
+| `tracker.py` | Sound, for the TIA and for cartridge POKEY: a note table showing what each chip can and cannot play, a text song format, WAV rendering, capture from a running game, MIDI import (one file, or `--part` a file per voice with its own distortion and transpose), and 6502 export with a player. |
+| `pokeymusic.py` | POKEY music for a game, compact: MIDI parts on a musical grid, cut into patterns stored once however often they play, volume envelopes, a 16-bit tempo, and a 6502 player whose channels a sound effect can borrow (`MU_MUTE`). Its WAV is the player's own output through the tracker's POKEY model, and `check` runs the 6502 player in the simulator against that model, frame by frame. |
 | `selftest.py` | Runs the toolkit against itself. Most checks need no cartridge; `--rom`, `--format` and `--log` add the round trips and the frame-by-frame check against hardware. The doc checks are in here too, because what slipped through last time was not a crash but a stale number. |
+| `texttokens.py` | **Text in fewer bytes.** Give it a game's strings and it chooses tokens for them -- pairs of letters and longer runs, words or not, whatever pays -- cuts each string for the fewest bytes, and writes the strings, the tables and `tk_print`, a 6502 routine of 104 bytes that prints them (asm.py's syntax). A pair costs two bytes and pays from its third use; a longer run costs its letters and one more. One game's 3,902 letters of station and story text went into 2,344 bytes, tables included. `--report` lists what it chose; `Tokens` is the class for a build script. The idea is Fatal Run's word tokens. |
+| `pack.py` | **Data in fewer bytes.** Two packed formats and the 6502 that unpacks them (asm.py's syntax): **runs** (zero runs and bytes as they are; `pk_runs`, 54 bytes, never reads what it wrote, so it can fill MARIA's RAM through a BankSet bank-RAM window) for pictures and sprite blocks, and **lz** (runs and repeats of earlier bytes; `pk_lz`, 90 bytes, reads its output back, so only into readable RAM) for tables and maps. Both cut the data for the fewest bytes and check the round trip. A sprite block went from 4,096 bytes to 2,058 in runs and 1,844 in lz; a level's characters and maps from 7,168 to 3,292 and 2,559. `--report` compares both with zlib; `pack_runs`/`pack_lz` are for a build script. |
 | `mktone.py` | Builds a cartridge that holds one POKEY setting (or, with `--tia`, one TIA channel's AUDC/AUDF) forever — a controlled single-tone oracle for checking the sound model against a real emulator, since comparing against a game's own audio measures the comparison more than the model. |
 | `colortest.py` | **Is MAME's palette right?** `build` writes colour test cartridges for the 2600 and 7800, NTSC and PAL (`tests/carts/colortest-*`): every colour code on screen at once, hue down and luminance across, between two white bars. The NTSC 7800 one is signed (`sign7800.py`), so it boots on a real console. Screenshot one on the renderer you trust (no CRT filters), `shoot` takes MAME's, and `compare ref.png mame.png -o cmp.png` finds the grid at any size, reads every cell and prints both colours and the difference (CIE delta E) code by code, with a split-cell picture; `--json` saves the reference palette. |
 | `artifacttest.py` | **Which artifact colours does a console make?** `build` writes `tests/carts/artifacttest-7800.a78` (signed, NTSC): twelve bands of one-byte 320A patterns (`$AA`, `$55`, `$88` `$44` `$22` `$11`, their inverses, `$CC`, solid), each with its number as blocks on its left. Through composite or RF a TV shows them as colour no palette entry has, the colour Tower Toppler's tower is made of: bands 1-2 two hues half a turn apart, bands 3-6 four hues a quarter turn apart. Photograph it on a console; `shoot` takes MAME's pictures with Composite Video off and at each Composite Artifact Phase; band 1's hue picks the phase (a 2026 console: phase 1, MiSTer's). `build` also writes `artifacthues-7800.a78`: all 16 hues in rows, each with solid, `$AA` and `$55` blocks at luminance 4, 8 and C, for fitting how patterns *in a colour* decode, which a console does differently from MiSTer's model. |
@@ -133,12 +136,23 @@ emulator section is worth reading before you write any probe.
 | `annotations.py` | Check an annotations file the way `disasm.py` reads it, before it quietly ignores half of it: a typo'd key (`label` for `labels`, with the nearest real one suggested), a key repeated in the JSON, a name given to two places or to a hardware register, a bad location or block, a bank-switch pin that is not a bank. With `--rom`, also entries that sit inside a data block you declared (a block wins, so the code is never traced), locations outside the image, and labels that point into the middle of an instruction. A block that starts inside another is a warning: the disassembler never reaches its start, so its name and note vanish. Checked against the 11 real annotation files in the sibling game repositories: all pass; Ball Blazer's one overlap is real, documented in its own note, and reported as the warning it is. |
 | `pcmap.py` | Name the routines a profile spent its time in. `probes/pcprof.lua` samples the program counter each time MARIA starts a zone -- about thirty evenly spaced samples a frame, no timer needed -- and this groups them under the nearest label below each address, using your annotations' names, a disassembly listing's, or a symbols file. A ranking, not a cost: the labels decide where a routine ends, and only the visible frame is sampled. |
 | `session.py` | Record and play back a MAME input session for any cartridge (`record`, `play`, `list`), saved beside it in `recordings/` and never overwritten. A recording replays exactly, so two replays give identical profiles; it is what `probes/reclength.lua`, `replay.py` and `regress.py` run over. `Record a session.bat` and `Play a recording.bat` are the drag-and-drop forms. |
+| `romscan.py` | **Before you publish: is any of the cartridge in there?** Finds every run of 16 (`--min`) of the cartridge's bytes, in order, in a tree (default: the git repository here): binaries byte for byte, text as `$A9`, `0xA9`, `A9h`, hex dumps and hex strings, a run spanning lines. Runs of one value are skipped. `--trace -- build.py ARGS` runs a Python build under an audit hook and lists every file it opened outside the tree, so you see that it read only the cartridge you gave it. Exit status 1 if anything was found. |
 | `inpoffset.py` | How far to shift a recording so it plays on a game that starts on another frame: another BIOS, `-bios skip`, a re-signed or patched build. Runs both sides with `probes/handover.lua` and prints the `-playback_offset` (MAME with the a7800 patch; the tools pass it from `A7800_PLAYBACK_OFFSET`); `--inp` then plays the recording shifted. A shifted recording can still drift on a game timed to the cycle ([`docs/pitfalls.md`](docs/pitfalls.md)). |
 | `regress.py` | Asks every build the same questions: a JSON list of MAME probe jobs (probe, recording, environment, expanded over lists of values), each reduced to one verdict line, run in parallel, saved as a baseline and compared against it. Built from Pole Position II's regression set, which it reproduces verdict for verdict. |
 | `sign7800.py` | Cartridge signatures. An NTSC 7800 hashes the cartridge and checks a signature over that hash at `$FF80`-`$FFF7`; a cartridge that fails is not refused, it is started in **2600 mode**, which looks like a black screen rather than an error. PAL consoles do not check and no emulator does, so a patched ROM works everywhere it gets tested and nowhere it gets played. Verifies, and signs -- the scheme is Rabin with public exponent 2, so a signature is a square root of the hash mod `n`, found by stepping the hash's one don't-care byte until a root exists. A port of Bruce Tomlin's `sign7800.c`, checked against stock dumps of two different games. Every build path here signs; the patch-set has to do it at apply time, since the signature covers the whole image and every combination of options has a different one. |
 | `spritedump.py` | Renders one direct-mode MARIA display-list object -- a real sprite at a known base/width/height/palette, optionally stacked from several zone-sized segments -- rather than a fixed 256-entry character sheet. Reads the palette straight out of a `dumpgfx.lua` register dump so the colours are the ones the game actually used. |
 
 ### Shipping a patch, and making it boot
+
+**Before publishing anything built from a cartridge, `romscan.py`** checks that
+none of the cartridge went in. It finds any run of 16 of its bytes, in order:
+- in the repository's files: binaries byte for byte, and text as `$A9`, `0xA9`,
+  `A9h`, hex dumps and hex strings, across lines;
+- in what a Python build opens: `--trace -- build.py ...` lists every file the
+  build opened outside the tree, so you can see it read only the cartridge you
+  gave it.
+
+The exit status is 1 if anything was found.
 
 Two things a 7800 patch needs that a diff does not give you.
 
@@ -215,7 +229,10 @@ reads, counting from the moment the game locks INPTCTRL so the BIOS's
 signature pass is not mistaken for use. `probes/snapwhen.lua` takes
 screenshots when a RAM byte says the moment has come.
 `probes/rendersurvey.lua` counts DLIs and WSYNCs per frame and dumps RAM for
-`zonebill.py`. All four come from the Pole Position II VS mod, where the
+`zonebill.py`. `probes/dlimargin.lua` measures how close each display
+interrupt's handler comes to the next one, and lists the frames where one ran
+into the next. That is how a colour that flickers only on slower hardware is
+found. All four come from the Pole Position II VS mod, where the
 wild-fetch trap ran against every build. `probes/handover.lua` records the moment a
 cartridge's reset code first runs (frame, registers, flags, INPTCTRL, RAM),
 which is how the two BIOSes in `docs/bios.md` were compared.
@@ -324,6 +341,31 @@ own self-test.
 Activision banking and Bankset are laid out (see
 [`docs/cartridges.md`](docs/cartridges.md)). Bankset images disassemble with MARIA's half as data, rebuild exactly, and the census and the screen rebuild read each half as the chip that uses it; which of MARIA's banks is in view is assumed, not yet confirmed (that doc says how). SOUPER and the 512K flat layout are
 recognised and refused with an explanation rather than laid out wrongly.
+
+## Disassembly projects
+
+Annotations and findings made with these tools; none holds a ROM or a listing.
+
+Long-running, live-verified disassemblies:
+[asteroids](https://github.com/Miasmark/asteroids-7800-disassembly),
+[ballblazer](https://github.com/Miasmark/ballblazer-7800-disassembly),
+[centipede](https://github.com/Miasmark/centipede-7800-disassembly),
+[digdug](https://github.com/Miasmark/digdug-7800-disassembly),
+[galaga](https://github.com/Miasmark/galaga-7800-disassembly),
+[mspacman](https://github.com/Miasmark/mspacman-7800-disassembly).
+
+One research pass each (about half an hour of an automated session, 2026-11-18; each README says
+how far to trust it):
+[planetsmashers](https://github.com/Miasmark/planetsmashers-7800-disassembly),
+[robotron](https://github.com/Miasmark/robotron-7800-disassembly),
+[commando](https://github.com/Miasmark/commando-7800-disassembly),
+[desertfalcon](https://github.com/Miasmark/desertfalcon-7800-disassembly),
+[cockpit sims](https://github.com/Miasmark/cockpit-sims-7800-survey) (Ace of Aces, Super Huey,
+F-18 Hornet, Tomcat),
+[RAM carts](https://github.com/Miasmark/ramcarts-7800-survey) (Tower Toppler, Jinks, Impossible
+Mission, Summer Games, Winter Games),
+[shops](https://github.com/Miasmark/shops-7800-survey) (Fatal Run, Scrapyard Dog),
+[alienbrigade-crossbow](https://github.com/Miasmark/alienbrigade-crossbow-7800-survey).
 
 ## Examples
 

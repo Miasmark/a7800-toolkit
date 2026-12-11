@@ -63,6 +63,16 @@ RAM-indexed operations that cannot have produced a read of a ROM address
 elsewhere on the map. One batch of hits was even attributed to a PC that was
 itself a RAM address, which cannot be a real 6502 program counter.
 
+*Corrected 2026-11-08:* a PC in RAM **can** be real. The 7800 BIOS copies its
+cartridge-checksum code into RAM and runs it there while the cartridge is
+mapped in, every boot. In Ms. Pac-Man a read tap on four orphan ROM blocks
+reported PC `$2404` for every hit, early in each run (about frames 14-160). It
+was not DMA: the return address on the stack led to live code at `$23FF`,
+called from a dispatcher also in RAM (`$238F`, `$23B7`), and those bytes match
+the BIOS ROM (that repo's FINDINGS, "The orphan blocks, actually resolved").
+Games run code from RAM too. So a RAM PC is a reason to look at what is in
+RAM at that moment (dump it, or peek the stack), not proof of DMA.
+
 MARIA's own graphics DMA shares the same bus the 6502 does, and it runs
 constantly during normal play -- scanning display-list entries, including empty
 ones, every frame. A tap installed on the shared address space cannot tell a
@@ -1144,6 +1154,15 @@ and writing the bank register only once the raster has passed; it also keeps
 the current bank in RAM so interrupt handlers can restore it. A routine that
 switches banks without that wait works in a test and tears the picture in play.
 
+*Corrected 2026-11-08:* the spin is not foreground code; it runs inside the
+NMI. The display interrupt's handler (`f6:$4104`) pages bank 0 in (`$410F`),
+points the RAM NMI vector (`$2135/$2136`) at a one-instruction handler
+(`f6:$416F`, `DEC $1E68 / RTI`), sets `$1E68` to zero and spins on it
+(`$4152-$4155`). The next zone's display interrupt nests, bumps the flag and
+returns. Only then does the outer handler restore the game's bank from `$BF`
+(`$4157`) and put the vector back. MARIA's own next interrupt says when the
+zone is done.
+
 
 ## A batch file's `%~dp0` ends in a backslash, and `"...\"` swallows the quote
 
@@ -1192,3 +1211,167 @@ CTRL bit 4 had been assumed one-byte characters, which halves every glyph's
 width; the same rebuild showed it. **Before reporting that a format is
 unsupported, reproduce what the machine draws with the format you assumed, and
 look.**
+
+## Writing a recorded state back mid-frame restarts the game's own frame counters
+
+A recording drifts on a newer build of the same game. To keep it in step, a replay can write each
+picture's recorded game state back. Karateka's MARIA Edition was checked that way, at every flip.
+- **What it showed:** the status bar's arrows grey instead of blue in some frames, about one in
+  four at times.
+- **What it was:** the game's DLI handler counts its calls in RAM (`$0F14`), and its colour sets in
+  another (`$0F0E`); it clears both in its vertical blank. The flip comes mid-frame. Writing the
+  recorded state there put the recorded counts back, so the next colour sets landed on the wrong
+  DLIs.
+- **Left alone:** with those two bytes not forced, all 1,957 level 3 frames of the same stretch
+  were right.
+
+**Leave out of a forced state anything counted within the frame**, such as DLI counters, line
+counters or a per-frame phase, or write the state at the frame's start. Before believing a fault
+seen only in a forced replay, look at it with the suspect bytes unforced.
+
+## MAME numbers snapshots from the folder's next free file, so a rerun's pictures don't start at 0000
+
+With `-snapshot_directory` and `video:snapshot()`, MAME names each picture by the next unused
+number in its folder. Run again into the same folder: the new pictures are `0101`... and the first
+run's `0000`-`0100` stay.
+
+A comparison that read `0000`-`0100` after each of six builds compared the first build's
+pictures six times. It led to three wrong conclusions about which build fixed a line of colour
+(Karateka's MARIA Edition, FINDINGS "The flickering arrows", corrected). Empty the folder before
+each run, or count its files before and after and read only the new ones.
+
+## A DLI's handler that runs into the next DLI moves that one's work by lines, in some frames only
+
+The 7800's NMI can't be masked. A game that holds a second DLI off until the first handler is done
+(because both use the same scratch bytes, say) runs the second one late. A game that doesn't
+interrupts its own handler. Either way the second handler's work lands late, but only in the frames
+where the first runs long. A music tick is the usual culprit, every other frame or every fourth,
+so the fault flickers. A machine that leaves the CPU a few per cent fewer cycles than MAME shows it
+where MAME doesn't.
+
+Measured on Karateka's MARIA Edition:
+- The music DLI's handler ended as late as line 213.6, and the status bar's colour DLI arrived at
+  line 214.4. That left 0.9 lines of margin in MAME.
+- On an FPGA core the arrows' colour flickered.
+- `probes/dlimargin.lua` lists every handler's end and margin, and the frames where one overran.
+
+The fix there was to write the colours in the NMI itself, before the game's handler, in the frames
+where that handler couldn't come on time. Two timings matter when doing that (MAME, with the
+a7800 fork's MARIA timing):
+- A palette write made at once, or after one `WSYNC`, still reached the last line of the zone the
+  DLI flagged: that line is on screen during the line after the NMI's.
+- After two `WSYNC`s it didn't. In 101 pictures the zone's last line changed in 50 with none or
+  one, and in none with two or more.
+- Writing every frame, not only when late, delays the game's own handler by those lines.
+
+*Corrected 2026-11-08:* "the zone the DLI flagged" is wrong if "flagged" means the zone whose DLL
+entry has bit 7 set. The line these writes reached is the last line of the zone **before** the
+flagged one: MARIA fetches zone N's entry, and raises the NMI, right after the DMA for zone N-1's
+last line. See `hardware.md`, "When a display interrupt fires".
+
+## On Windows, MAME's Left Alt button sends the keys to the window's menu
+
+MAME's default for a 7800 joystick's button 2 is Left Alt. In a window, Windows takes a lone tap of
+Left Alt for the window's menu, and the keys go there, not to MAME, until the next tap. The button
+seems to lock up, and the recording has no presses for that stretch. A recording holds only what
+MAME received, so nothing in the game is wrong.
+
+Seen on a Karateka session: a fight with punches and no button-2 press for 190 frames.
+`tools/session.py` now passes `templates/mame-ctrlr/a7800-keys.cfg` on Windows, which puts button 2
+on Space or Left Shift (`--alt-ok` keeps MAME's keys). Recordings store buttons, not keys, so old
+and new recordings play back the same.
+
+## A flat cartridge is one space, and code in RAM is not the cartridge's
+
+`probes/exectrace.lua` named every address by bank: `b0:8123`, `f7:C456`. That is right for a
+SuperGame and wrong for a flat 32K or 48K cartridge, whose one space is `rom` everywhere else in
+the toolkit. `dyn.py` then merged entries the disassembler had no space for and stopped with "the
+disassembler failed after merging; nothing kept". The same happened with a log that held code run
+from RAM (`ram:1D30`: a title screen's handler copied there).
+
+Seen on Desert Falcon (48K) and Commando (its title code runs at `$1D00`). Now: the probe writes
+`rom:` when `A7800_XT_BANKS` is 1, which `cart.py`'s `probe_env` gives for a flat cartridge;
+`dyn.py` reads a flat cartridge's bank names as `rom` and leaves out what is not in the cartridge,
+saying how many lines and of which space. On Desert Falcon the old `dyn.py` kept nothing; the new
+one reaches all 2,732 executed instructions (193 were unreached before it).
+
+## An NMI vector can point into RAM
+
+Desert Falcon's NMI vector is `$0040`: a `JMP` the game keeps in zero page and rewrites as each
+display interrupt arms the next. `probes/dlitimes.lua` timed the first fetch at the vector's target
+with a tap on `$4000-$FFFF`, so it printed the zones and no `nmi` line at all. It now puts a tap of
+its own on a vector below `$4000` (90 `nmi` lines in 30 frames there, where there were none).
+
+Do not confuse this with the commoner shape, a ROM handler that begins `JMP (ptr)` through a RAM
+pointer (Robotron `JMP ($59)`, Commando `JMP ($AE)`, Alien Brigade `JMP ($DD)`): there the vector
+is in ROM and the probe always worked.
+
+## A list of lists has no end mark
+
+MARIA walks the display list list until the frame's last scanline; nothing in the list says where
+it ends. `dlwalk.py --dll ADDR --zones 25` decoded 25 entries whatever they were, so after a short
+list it printed the bytes that follow it as two more "zones" (seen on a Robotron RAM dump: 18
+entries, 263 scanlines, then garbage). It now stops where the scanlines reach the frame's
+(`--frame-lines`, 263 by default, 313 for PAL, 0 to show every entry asked for) and says how many
+entries it left out.
+
+## An indexed load's dummy read reaches a read tap; an `INC` reaches a write tap twice
+
+`LDA abs,X` that crosses a page first reads `address - $100` (the 6502's dummy read), and a read
+tap sees it: a tap on a table then names code that only reads the page above. A read-modify-write
+instruction (`INC`, `DEC`, `ASL` on memory) writes the old value back before the new one, so a
+write tap counts it twice. Both seen on Robotron: a read tap on its zone tables named a dozen wrong
+readers, and edit counts came out doubled.
+
+Check a tap's hit against the instruction at its PC before believing it, and count
+read-modify-write stores once.
+
+## A RAM dump at the end of a frame can hold half-built lists
+
+A game that builds its display lists across the frame boundary (Desert Falcon builds every second
+frame, from the HUD's interrupt into the next frame's first lines) is caught mid-build by a dump
+taken in MAME's frame callback. A model of the builder compared against such dumps "failed" on
+frames where nothing was wrong. Sampled at the builder's own last store, Alien Brigade's model went
+from scattered false differences to 16,465 builds of 16,465 byte-exact.
+
+Take the dump where the builder finishes (a tap on its final store or its `RTS`), not where the
+emulator's frame ends.
+
+## A game's random numbers can depend on timing
+
+Three retail generators stir something timing-dependent into their state: Robotron adds a stale
+stack byte its NMI samples, Desert Falcon calls its generator from the idle loop and from an
+interrupt, Planet Smashers lets the caller's carry in and calls a second copy from the NMI. On
+such a cartridge a patch that moves one cycle changes every later draw, so an `.inp` recording
+diverges even when the patch is right ("Patching a ROM desynchronises `.inp` playback from the
+first frame" is the other way a recording is lost).
+
+Read how the generator is seeded and who calls it before trusting a recording as a regression
+test; where timing gets in, validate by forcing state at chosen frames and comparing short
+stretches.
+
+## Poking one state byte can leave its companions behind
+
+Poking Robotron's wave number to reach a late wave gave that wave's enemy counts at an early
+wave's speeds: the speed tables are indexed by a second byte that only the game's own wave-end
+code moves. The runs looked healthy and measured the wrong load. Poke the game's own test for the
+event (the bytes its "level over" compare reads) so its code moves everything, or poke every byte
+the event writes.
+
+## A table of addresses less one is a jump table too
+
+The tracer followed `JMP (zp)` through a table and stopped at the other common dispatch, the RTS
+trick: `LDA tbl_hi,X / PHA / LDA tbl_lo,X / PHA / RTS`, each entry a handler's address less one.
+Planet Smashers dispatches its phases, its 35 object types, its hit handlers and its 24 zone
+placers this way, so from the vectors the listing held 2,352 instructions of about 7,860; the rest
+was `.byte` rows, and every handler had to be found and added by hand (a script read the tables
+out of the ROM).
+
+`disasm.py` now follows it (`scan_dispatch`): the five instructions exactly, the table interleaved
+or in two halves, read while each entry points at plausible code. On Planet Smashers it reaches
+7,726 instructions from the vectors alone, none of them outside the listing the hand-added entries
+gave; Desert Falcon, Robotron, Galaga, Asteroids and Food Fight come out as before.
+
+If a game pushes the address some other way (a `JSR` to a routine that does the pushing, the two
+loads far apart), the tables still have to be declared as entries: look for a `PHA / PHA / RTS`
+tail when a listing is mostly `.byte`.
