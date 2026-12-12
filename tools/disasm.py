@@ -251,8 +251,9 @@ class Analyzer:
                             self.xrefs[(tspace, tgt)].add(loc)
                             if (tspace, tgt) not in self.kinds:
                                 self.kinds[(tspace, tgt)] = "data"
-                    else:
-                        self.ramrefs[tgt].add(loc)
+                    elif not (getattr(self.cart, "astromath", False)
+                              and a7800.ASTROMATH_BASE <= tgt < a7800.ASTROMATH_BASE + 0x20):
+                        self.ramrefs[tgt].add(loc)      # (the AstroCart math unit is not RAM)
 
                 # --- control flow ---
                 if mn == "JSR":
@@ -588,6 +589,11 @@ class Emitter:
         if pk is not None and pk <= tgt < pk + 16:
             write = None if mn is None else (mn in m6502.STORES)
             return self.note(src[0], a7800.sym_for(tgt, ct, write), tgt)
+        # the AstroCart math unit ("ACM" in the header): the same, read side or write side
+        if (getattr(self.cart, "astromath", False)
+                and a7800.ASTROMATH_BASE <= tgt < a7800.ASTROMATH_BASE + 0x20):
+            write = None if mn is None else (mn in m6502.STORES)
+            return self.note(src[0], a7800.astromath_syms(write)[tgt], tgt)
         # hardware register?
         hw = a7800.HW.get(tgt)
         # $01 is INPTCTRL only until the cartridge locks it; a store to it

@@ -119,7 +119,8 @@ def hardware_names():
     names = set()
     for table in (a7800.TIA, a7800.TIA_LOCKED, a7800.MARIA, a7800.RIOT):
         names |= set(table.values())
-    for table in (a7800.POKEY_WRITE, a7800.POKEY_READ):
+    for table in (a7800.POKEY_WRITE, a7800.POKEY_READ, a7800.ASTROMATH_WRITE,
+                  a7800.ASTROMATH_READ):
         names |= set(table.values())
     return names
 

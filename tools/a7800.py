@@ -142,9 +142,56 @@ def pokey_syms(base, write=None):
     return out
 
 
-def sym_for(addr, cart_type=0, write=None):
-    """A name for a hardware address, POKEY included when the cart has one."""
+# --- the AstroCart math unit --------------------------------------------------
+# On the cartridge at $0420-$043F when the header has "ACM" in bytes 59-61 (tools/astromath.py).
+# Like POKEY, a register reads as one thing and writes as another: $0430 is A's low byte on a
+# write and the product's lowest byte on a read. The RTL names the operands X, Y, T (the trig
+# block), A, B, N, D and its results product, Q, R, square root and RND; the AM_ names here are the
+# toolkit's (the unit's own documentation is not published), with _L/_H for a 16-bit register's
+# bytes and 0-3 for a 32-bit one's, lowest first.
+ASTROMATH_BASE = 0x0420
+ASTROMATH_WRITE = {
+    0x00: "AM_X_L", 0x01: "AM_X_H", 0x02: "AM_Y_L", 0x03: "AM_Y_H",
+    0x04: "AM_T_L", 0x05: "AM_T_H",
+    0x10: "AM_A_L", 0x11: "AM_A_H", 0x12: "AM_B_L", 0x13: "AM_B_H",
+    0x14: "AM_N0", 0x15: "AM_N1", 0x16: "AM_N2", 0x17: "AM_N3",
+    0x18: "AM_D_L", 0x19: "AM_D_H", 0x1A: "AM_SIGNED", 0x1B: "AM_ACC",
+    0x1E: "AM_SEED",
+}
+ASTROMATH_READ = {
+    0x00: "AM_XR_L", 0x01: "AM_XR_H", 0x02: "AM_YR_L", 0x03: "AM_YR_H",
+    0x04: "AM_ANG_L", 0x05: "AM_ANG_H", 0x06: "AM_LEN_L", 0x07: "AM_LEN_H",
+    0x0F: "AM_VERSION",
+    0x10: "AM_PROD0", 0x11: "AM_PROD1", 0x12: "AM_PROD2", 0x13: "AM_PROD3",
+    0x14: "AM_Q0", 0x15: "AM_Q1", 0x16: "AM_Q2", 0x17: "AM_Q3",
+    0x18: "AM_R_L", 0x19: "AM_R_H", 0x1A: "AM_SQRT_L", 0x1B: "AM_SQRT_H",
+    0x1C: "AM_SIGN", 0x1D: "AM_DIV0", 0x1E: "AM_RANDOM", 0x1F: "AM_ID",
+}
+
+
+def astromath_syms(write=None):
+    """The math unit's register names: the write side (True), the read side (False), or both
+    (None: "AM_A_L/AM_PROD0" where the direction is not known). An offset with no register on
+    either side is AM_nn."""
+    out = {}
+    for i in range(0x20):
+        w, r = ASTROMATH_WRITE.get(i), ASTROMATH_READ.get(i)
+        if write is True:
+            name = w
+        elif write is False:
+            name = r
+        else:
+            name = "%s/%s" % (w, r) if w and r else (w or r)
+        out[ASTROMATH_BASE + i] = name or "AM_%02X" % i
+    return out
+
+
+def sym_for(addr, cart_type=0, write=None, astromath=False):
+    """A name for a hardware address, POKEY and the AstroCart math unit included when the cart
+    has them."""
     base = pokey_base(cart_type)
     if base is not None and base <= addr < base + 16:
         return pokey_syms(base, write)[addr]
+    if astromath and ASTROMATH_BASE <= addr < ASTROMATH_BASE + 0x20:
+        return astromath_syms(write)[addr]
     return HW.get(addr)

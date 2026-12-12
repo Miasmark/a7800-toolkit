@@ -5223,6 +5223,96 @@ def t_colortest():
     return "4 cartridges match a fresh build; 256 cells read back exactly"
 
 
+def t_astromath():
+    """astromath.py: the AstroCart math unit's model gives the RTL's answers (a saved transcript
+    of astromath.v in Icarus Verilog); the committed test cartridge is what it builds and is
+    signed; the simulator runs it to green, and red without ACM in the header; only the 6502's
+    read of $043E steps the generator; branchforce's copies carry the unit; the disassembler
+    names the registers by direction and the listing still rebuilds the image; newgame
+    --astromath asks for the unit."""
+    import astromath
+    import a7800
+    import branchforce
+    import sign7800
+    import sim
+    import cart as cart_module
+    golden = os.path.join(ROOT, "tests", "golden", "astromath-rtl.txt")
+    compared, diffs = astromath.replay(io.open(golden).read().splitlines())
+    assert compared > 30000 and not diffs, diffs[:3]
+    # and a plain product, by hand: $00FF x $0002
+    unit = astromath.AstroMath()
+    unit.write(0x10, 0xFF)
+    unit.write(0x12, 0x02)
+    assert unit.peek(0x10) == 0xFE and unit.peek(0x11) == 0x01
+    d = tempfile.mkdtemp(prefix="astromath-")
+    try:
+        rom = os.path.join(d, "astromath-7800.a78")
+        expect = astromath.build_cart(rom)
+        built = io.open(rom, "rb").read()
+        committed = os.path.join(ROOT, "tests", "carts", "astromath-7800.a78")
+        assert io.open(committed, "rb").read() == built, (
+            "tests/carts/astromath-7800.a78 is stale: python tools/astromath.py --cart "
+            "tests/carts/astromath-7800.a78")
+        assert sign7800.verify(built[128:]) and built[59:62] == b"ACM"
+        c = cart_module.Cart(rom)
+        assert c.astromath and "math unit   $0420-$043F" in c.describe()
+        bus = sim.run(c, 10)
+        errs = bus.read(0x80) + 256 * bus.read(0x81)
+        assert bus.read(0x82) == 0x5A and errs == 0 and bus.maria.get(0x20) == 0xC6, errs
+        got = bytes(bus.read(astromath.RESULTS + i) for i in range(len(expect)))
+        assert got == bytes(expect)
+        assert "used the AstroCart math unit" in sim.astromath_notes(bus)[0]
+        plain = os.path.join(d, "plain.a78")
+        io.open(plain, "wb").write(built[:59] + b"\0\0\0" + built[62:])
+        pb = sim.run(cart_module.Cart(plain), 10)
+        assert pb.am is None and not sim.astromath_notes(pb)
+        assert pb.read(0x80) + 256 * pb.read(0x81) > 1000 and pb.maria.get(0x20) == 0x44
+        # the generator: the 6502's read steps it, MARIA's does not, nor does $042E
+        b = sim.Bus(c)
+        first = b.mem(0x043E)
+        assert b.mem(0x043E) == first and b.read(0x042E) == 0 and b.read(0x043E) == first
+        assert b.read(0x043E) != first
+        # branchforce's snapshots carry the unit's state
+        b.write(0x0430, 7)
+        snap = branchforce.snapshot(b, sim.CPU(b), 0x8000)
+        b.write(0x0430, 9)
+
+        class Quiet(object):
+            def attach(self, bus, cpu):
+                pass
+        rb, _ = branchforce.restore(c, snap, False, Quiet())
+        assert rb.am.ra == 7 and rb.am.rx == b.am.rx
+        # names by direction, in the tables and in a listing that still rebuilds
+        assert a7800.astromath_syms(True)[0x0430] == "AM_A_L"
+        assert a7800.astromath_syms(False)[0x0430] == "AM_PROD0"
+        assert a7800.astromath_syms(None)[0x043E] == "AM_SEED/AM_RANDOM"
+        assert a7800.sym_for(0x0430, 0, False, astromath=True) == "AM_PROD0"
+        assert a7800.sym_for(0x0430, 0, False) is None
+        ann = os.path.join(d, "annotations.json")
+        run_tool("init.py", rom, "-o", ann)
+        run_tool("disasm.py", rom, "-c", ann, "-o", os.path.join(d, "src"))
+        listing = io.open(os.path.join(d, "src", "rom.asm"), encoding="utf-8").read()
+        for want in ("STA       AM_SEED", "LDA       AM_RANDOM", "STA       AM_A_L",
+                     "LDA       AM_PROD0", "AM_ID            = $043F"):
+            assert want in listing, want
+        assert "ram_042" not in listing and "ram_043" not in listing
+        out = subprocess.run([sys.executable, os.path.join(HERE, "build.py"), rom, "-d",
+                              os.path.join(d, "src")], cwd=d, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT).stdout.decode()
+        assert "identical to reference ROM: YES" in out, out[-300:]
+        # newgame --astromath: the names in the source, ACM in the header, the same code
+        run_tool("newgame.py", os.path.join(d, "ng"), "--astromath", "--build")
+        ng = io.open(os.path.join(d, "ng", "game.a78"), "rb").read()
+        assert ng[59:62] == b"ACM"
+        assert "AM_RANDOM  = $043E" in io.open(os.path.join(d, "ng", "game.asm")).read()
+        run_tool("newgame.py", os.path.join(d, "ng"), "--build")     # a rebuild keeps it
+        assert io.open(os.path.join(d, "ng", "game.a78"), "rb").read() == ng
+    finally:
+        shutil.rmtree(d, True)
+    return ("the RTL's %d answers; the test cartridge's %d checks pass in the simulator and fail "
+            "without ACM; names by direction; the listing rebuilds" % (compared, len(expect)))
+
+
 def t_artifacttest():
     """artifacttest.py: the committed cartridge is what it builds, it is signed,
     and its display lists, walked as MARIA walks them in 320A mode, draw every
@@ -6377,6 +6467,7 @@ def main():
     r.check("romscan", t_romscan)
     r.check("bankset rules", t_bankset_rules)
     r.check("pokey chip", t_pokeychip)
+    r.check("AstroCart math unit", t_astromath)
     r.check("MCP server", t_mamemcp)
     r.check("BIOS skip", t_bios_skip)
     r.check("playback offset", t_playback_args)

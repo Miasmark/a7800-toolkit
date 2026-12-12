@@ -99,6 +99,8 @@ def read_header(raw):
         "region": "PAL" if h[57] & 1 else "NTSC",
         "save_hsc": bool(h[58] & 1),
         "save_savekey": bool(h[58] & 2),
+        # the AstroCart math unit at $0420-$043F (tools/astromath.py): "ACM" in bytes 59-61
+        "astromath": h[59:62] == b"ACM",
         "footer": h[100:128].rstrip(b"\0").decode("latin1"),
     }
 
@@ -474,6 +476,14 @@ class Cart(object):
         """
         return pokeys_for((self.info or {}).get("cart_type", 0))
 
+    # -- the AstroCart math unit ---------------------------------------------
+    @property
+    def astromath(self):
+        """True if the header asks for the AstroCart math unit at $0420-$043F ("ACM" in bytes
+        59-61; tools/astromath.py). It is outside the cartridge's address space, like a POKEY
+        at $0450, so the layout does not change."""
+        return bool((self.info or {}).get("astromath"))
+
     def _check_activision(self):
         """An Activision image whose vectors come out wrong is laid out the other way.
 
@@ -760,6 +770,8 @@ class Cart(object):
                          % (pk, pk + 15,
                             "  (inside the cartridge address space)"
                             if pk == 0x4000 else ""))
+        if self.astromath:
+            lines.append("  math unit   $0420-$043F  (AstroCart: header bytes 59-61 \"ACM\")")
         v = self.vectors()
         lines.append("  vectors     NMI $%04X  RESET $%04X  IRQ $%04X"
                      % (v["NMI"], v["RESET"], v["IRQ"]))

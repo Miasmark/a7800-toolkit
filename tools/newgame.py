@@ -5,6 +5,12 @@ on screen.
 
     python tools/newgame.py mygame --title "My Game"
     python tools/newgame.py mygame --build          # also write mygame/game.a78
+    python tools/newgame.py mygame --astromath      # with the AstroCart math unit
+
+`--build` on a project that already has its game.asm assembles it again, leaving the source
+alone. `--astromath` adds the AstroCart math unit's register names to the source (the unit:
+tools/astromath.py) and marks the source so that every build puts "ACM" in the header, which is
+what asks an emulator or the AstroCart for the unit.
 
 Every other tool here reads a cartridge somebody else wrote. This one writes
 the smallest cartridge that is still a real one, because the gap between "I
@@ -71,7 +77,29 @@ def sprite_rows():
     return rows
 
 
-def source(title):
+ACM_MARK = "; ACM: this cartridge uses the AstroCart math unit (header bytes 59-61)"
+
+
+def astromath_equates():
+    """The math unit's registers, for the generated source: a register reads as one thing and
+    writes as another, so both names are given."""
+    import a7800
+    L = [ACM_MARK,
+         "; ---- the AstroCart math unit at $0420-$043F (tools/astromath.py) ----",
+         "; Write the operands low byte first; every answer is ready by the next",
+         "; instruction. T is in 65536ths of a turn. $043A bit 0: signed. $043B: 1",
+         "; clears the accumulator, 2 adds A x B, 3 subtracts it, 4 copies it to N.",
+         "; Reading AM_RANDOM steps the generator: do not use STA AM_SEED,X (its",
+         "; dummy read of the target steps it too)."]
+    for i in range(0x20):
+        w, r = a7800.ASTROMATH_WRITE.get(i), a7800.ASTROMATH_READ.get(i)
+        for nm, side in ((w, "write"), (r, "read")):
+            if nm:
+                L.append("%-10s = $%04X    ; %s" % (nm, a7800.ASTROMATH_BASE + i, side))
+    return L
+
+
+def source(title, astromath=False):
     rows = sprite_rows()
     hexb = lambda bs: ",".join("$%02X" % b for b in bs)
 
@@ -110,6 +138,9 @@ def source(title):
     a("SHIPX      = $0080        ; the sprite's x position, in pixels")
     a("FRAME      = $0081")
     a("")
+    if astromath:
+        L.extend(astromath_equates())
+        a("")
     a("    .org $C000")
     a("")
     a("; ======================================================================")
@@ -341,7 +372,7 @@ def source(title):
     return "\n".join(L) + "\n"
 
 
-def header(size, title):
+def header(size, title, astromath=False):
     """A 16K linear .a78 header. cart.py reads these; this writes one."""
     h = bytearray(128)
     h[0] = 1
@@ -353,6 +384,8 @@ def header(size, title):
     h[55] = 1                                 # joystick
     h[56] = 1
     h[57] = 0                                 # NTSC
+    if astromath:
+        h[59:62] = b"ACM"                     # the AstroCart math unit
     h[100:128] = b"ACTUAL CART DATA STARTS HERE"
     return bytes(h)
 
@@ -360,13 +393,14 @@ def header(size, title):
 def build(outdir, title):
     import asm
     src = os.path.join(outdir, "game.asm")
-    data = asm.Assembler().assemble(open(src, encoding="utf-8").read().splitlines())
+    text = open(src, encoding="utf-8").read()
+    data = asm.Assembler().assemble(text.splitlines())
     if len(data) != ROM_SIZE:
         raise SystemExit("assembled %d bytes, expected %d -- the .res padding "
                          "no longer reaches $FFFF" % (len(data), ROM_SIZE))
     out = os.path.join(outdir, "game.a78")
     with open(out, "wb") as f:
-        f.write(header(len(data), title))
+        f.write(header(len(data), title, astromath=ACM_MARK in text))
         f.write(data)
     return out, len(data)
 
@@ -379,16 +413,24 @@ def main():
                     help="assemble the generated source into a .a78 too")
     ap.add_argument("--force", action="store_true",
                     help="overwrite an existing game.asm")
+    ap.add_argument("--astromath", action="store_true",
+                    help="use the AstroCart math unit: its register names, and ACM in the header")
     args = ap.parse_args()
 
     os.makedirs(args.outdir, exist_ok=True)
     src = os.path.join(args.outdir, "game.asm")
     if os.path.exists(src) and not args.force:
-        raise SystemExit("%s exists -- refusing to overwrite your source. "
-                         "Pass --force if that is what you want." % src)
-    with open(src, "w", encoding="utf-8") as f:
-        f.write(source(args.title))
-    print("wrote %s" % src)
+        if not args.build:
+            raise SystemExit("%s exists -- refusing to overwrite your source. "
+                             "Pass --force if that is what you want." % src)
+        if args.astromath:
+            raise SystemExit("%s exists: --astromath only applies to a new source (or with "
+                             "--force)" % src)
+        print("%s exists: assembling it as it is" % src)
+    else:
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(source(args.title, astromath=args.astromath))
+        print("wrote %s" % src)
 
     if args.build:
         out, n = build(args.outdir, args.title)

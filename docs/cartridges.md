@@ -15,6 +15,7 @@ before doing anything that cares about ROM contents, including building patches.
 | 55-56 | controller 1, controller 2 |
 | 57 | region: bit 0 set means PAL |
 | 58 | save device: bit 0 high score cart, bit 1 SaveKey |
+| 59-61 | `ACM`: the AstroCart math unit at `$0420-$043F` (`hardware.md`) |
 | 100-127 | footer, usually `ACTUAL CART DATA STARTS HERE` |
 
 A headerless dump is perfectly usable; you lose the mapper declaration and have
@@ -142,6 +143,14 @@ register map, whose read and write sides differ.
 
 Two prototypes in the library declare a POKEY at `$4000` *and* ROM there.
 `cart.py` lays them out and warns, rather than choosing one silently.
+
+## The AstroCart math unit
+
+Asked for with `ACM` in header bytes 59-61 rather than a cart-type bit, and like a POKEY at
+`$0450` it sits outside cartridge address space, so it changes no layout. `cart.py` reports it,
+the simulator runs it (`tools/astromath.py`, checked against the unit's RTL), and the
+disassembler names its registers; `hardware.md` has the register map. No image in the library
+uses it: it is new hardware (2026), and the one game written for it so far is its author's.
 
 ## Coverage
 

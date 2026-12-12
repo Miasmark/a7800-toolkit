@@ -94,11 +94,15 @@ def identity(c, rom):
     pk = c.pokeys()
     lines.append("| sound | %s |" % (
         ("POKEY at " + ", ".join("$%04X" % b for b in pk)) if pk else "TIA"))
+    am = bool(getattr(c, "astromath", False))
+    if am:
+        lines.append("| math unit | AstroCart, $0420-$043F (header bytes 59-61 \"ACM\"; "
+                     "`tools/astromath.py`) |")
     v = c.vectors()
     lines.append("| vectors | %s |" % "  ".join(
         "%s $%04X" % (k.upper(), a) for k, a in sorted(v.items())))
     return lines, {"title": info.get("title"), "region": info.get("region"),
-                   "mapper": mapper, "pokeys": pk,
+                   "mapper": mapper, "pokeys": pk, "astromath": am,
                    "vectors": {k: a for k, a in v.items()}}
 
 
@@ -899,7 +903,8 @@ def main(argv=None):
                                  % sim_engine.bus.jammed)
             import sim as _sim
             for note in (_sim.rule_break_notes(getattr(sim_engine, "bus", None))
-                         + _sim.pokey_notes(getattr(sim_engine, "bus", None))):
+                         + _sim.pokey_notes(getattr(sim_engine, "bus", None))
+                         + _sim.astromath_notes(getattr(sim_engine, "bus", None))):
                 rep.notes.append(note[0].upper() + note[1:] + ".")
             runs = [
                 ("music", "What it sounds like", lambda: sim_engine.music(out, rep)),

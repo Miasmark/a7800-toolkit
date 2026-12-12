@@ -275,7 +275,8 @@ def read_bytes(a, n):
 def symbol(v, write=None):
     ctype = (M.cart.info or {}).get("cart_type", 0) if M.cart is not None else 0
     try:
-        return a7800.sym_for(v, ctype, write)
+        return a7800.sym_for(v, ctype, write,
+                             astromath=bool(M.cart is not None and M.cart.astromath))
     except Exception:                                            # noqa: BLE001
         return None
 

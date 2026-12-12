@@ -281,6 +281,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cart as cart_module
 import m6502
+import astromath
 import pokeychip
 
 # Flags
@@ -401,6 +402,8 @@ class Bus(object):
             self.pk[base] = pokeychip.PokeyChip()
             for r in range(16):
                 self.pokeys.add(base + r)
+        # the AstroCart math unit at $0420-$043F, when the header asks for it ("ACM")
+        self.am = astromath.AstroMath() if getattr(cart, "astromath", False) else None
 
     RIOT_BIAS = 1       # cycles from the write that starts the timer to the first count (fitted)
 
@@ -433,6 +436,8 @@ class Bus(object):
     # -- reads
     def read(self, a):
         a &= 0xFFFF
+        if self.am is not None and 0x0420 <= a < 0x0440:
+            return self.am.read(a - 0x0420)
         if a in self.pokeys and not (self.rom_over_pokey and self.cart.space_of(a, self.bank)):
             return self.pk[a & ~0x0F].read(a & 0x0F, self.cpu_cycles())
         if a >= self.rom_low:
@@ -496,6 +501,9 @@ class Bus(object):
     def write(self, a, v):
         a &= 0xFFFF
         v &= 0xFF
+        if self.am is not None and 0x0420 <= a < 0x0440:
+            self.am.write(a - 0x0420, v)
+            return
         if self.mram is not None and a >= 0xC000:
             self.mram[a - 0xC000] = v         # the CPU writing MARIA's RAM
             return
@@ -662,6 +670,8 @@ class Bus(object):
                 except Exception:                            # noqa: BLE001
                     return 0xFF
             return 0xFF
+        if self.am is not None and 0x0420 <= a < 0x0440:
+            return self.am.peek(a - 0x0420)     # MARIA's reads do not step the random generator
         return self.read(a)
 
     def zones(self):
@@ -720,6 +730,18 @@ def rule_break_notes(bus):
                    "spec says execution from Sally's cart RAM is not supported, and the a7800 port "
                    "of MAME reads $FF there; so does this run" % (n["exec"][1], n["exec"][0]))
     return out
+
+
+def astromath_notes(bus):
+    """What the program did with the AstroCart math unit, in words (nothing if it has none)."""
+    am = getattr(bus, "am", None)
+    if am is None:
+        return []
+    if not (am.reads or am.writes):
+        return ["the header asks for the AstroCart math unit ($0420-$043F) but the run never "
+                "touched it"]
+    return ["it used the AstroCart math unit at $0420-$043F (%d writes, %d reads), modelled "
+            "from its RTL (tools/astromath.py)" % (am.writes, am.reads)]
 
 
 def pokey_notes(bus):

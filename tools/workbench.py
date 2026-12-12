@@ -84,6 +84,7 @@ def cart_info():
         "side": getattr(c, "side", "sally"),
         "pokeys": ["$%04X" % b for b in c.pokeys()],
         "chip": "pokey" if c.pokeys() else "tia",
+        "astromath": bool(getattr(c, "astromath", False)),
         "spaces": spaces,
         "vectors": {k: "$%04X" % v for k, v in c.vectors().items()},
         "warnings": list(c.warnings),
@@ -1470,7 +1471,8 @@ function bytes(n){return n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/10
 async function load(){
   INFO=await api('/api/info'); ENV=await api('/api/env'); KINDS=(await api('/api/kinds')).kinds;
   $('what').textContent=INFO.rom+'  '+INFO.mapper+'  '+Math.round(INFO.size/1024)+'K  '+
-    INFO.region+'  '+INFO.chip.toUpperCase()+(INFO.pokeys.length?' at '+INFO.pokeys.join(', '):'');
+    INFO.region+'  '+INFO.chip.toUpperCase()+(INFO.pokeys.length?' at '+INFO.pokeys.join(', '):'')+
+    (INFO.astromath?'  AstroCart math unit':'');
   const pill=$('envpill');
   pill.textContent=ENV.ready?('MAME '+(ENV.mame_version||'')+' ready'):'no MAME: simulator only';
   pill.className='pill '+(ENV.ready?'ok':'');

@@ -15,6 +15,7 @@ people called out.
 | `$0120-$013F` | MARIA again |
 | `$0140-$01FF` | RAM -- **mirror of `$2140-$21FF`** (the 6502's stack) |
 | `$0280-$02FF` | RIOT I/O -- joysticks, console switches, timers |
+| `$0420-$043F` | the AstroCart math unit, when the cartridge has one (below) |
 | `$0480-$04FF` | RIOT RAM |
 | `$1800-$27FF` | the 4K RAM block |
 | `$2800-$3FFF` | mirrors of RAM |
@@ -438,6 +439,62 @@ random number generator, and the same address on write would be `SKRES`. A
 disassembler knows which side an instruction is on, so it can pick the right
 name -- `disasm.py` does, and `LDA RANDOM` next to `STA SKCTL` is a much better
 listing than two references to `$400A`.
+
+## The AstroCart math unit, when a cartridge has one
+
+Another chip on the cartridge, not in the console: Jason Rowe's AstroCart carries a math unit
+at `$0420-$043F` -- a 16 x 16 multiplier with an accumulator, a 32 / 16 divider, a square root,
+a random number generator and a CORDIC trig block that turns a vector by an angle and measures
+one. A cartridge asks for it with **`ACM` in header bytes 59-61**, not with a cart-type bit.
+The design is MIT-licensed RTL in the AstroCart branch of MiSTer's 7800 core
+(`jasonfrowe/Atari7800_MiSTer_AstroCart`, branch `astromath`, `rtl/AstroMath/astromath.v`,
+version 2 of the unit); the Atari MAME fork has a C++ port of it, and `tools/astromath.py` is
+this toolkit's model, checked against the RTL in Icarus Verilog -- 568,898 answers from 20,000
+random writes and the targeted cases, none different (`python tools/astromath.py --rtl
+astromath.v`; the selftest replays a saved transcript, `tests/golden/astromath-rtl.txt`).
+
+Like POKEY, **a register reads as one thing and writes as another**. Offsets from `$0420`;
+16-bit operands are written low byte first:
+
+| offset | write | read |
+|---|---|---|
+| `$00`-`$05` | X, Y, T: the trig block (`AM_X_L` ... `AM_T_H`) | X and Y turned by T (`AM_XR_L` ... `AM_YR_H`), then the angle of (X, Y) (`AM_ANG_L/H`) |
+| `$06`-`$07` | -- | the length of (X, Y) (`AM_LEN_L/H`) |
+| `$0F` | -- | `$A2`, the version (`AM_VERSION`) |
+| `$10`-`$13` | A, B (`AM_A_L` ... `AM_B_H`) | the product A x B, 32 bits (`AM_PROD0`-`3`) |
+| `$14`-`$17` | N, 32 bits (`AM_N0`-`3`) | the quotient N / D (`AM_Q0`-`3`) |
+| `$18`-`$19` | D (`AM_D_L/H`) | the remainder (`AM_R_L/H`) |
+| `$1A` | bit 0: signed (`AM_SIGNED`) | the square root of N, low byte (`AM_SQRT_L`) |
+| `$1B` | 1 clear the accumulator, 2 add A x B, 3 subtract it, 4 copy it to N (`AM_ACC`) | the square root, high byte (`AM_SQRT_H`) |
+| `$1C` | -- | the signed bit (`AM_SIGN`) |
+| `$1D` | -- | 1 while D is 0 (`AM_DIV0`) |
+| `$1E` | shift in a seed byte (`AM_SEED`) | the next random byte, and a step (`AM_RANDOM`) |
+| `$1F` | -- | `$A1` (`AM_ID`) |
+
+The names are the toolkit's (the RTL calls the operands X, Y, T, A, B, N, D and the results the
+product, Q, R, the square root and RND; the unit's own documentation is not published).
+What a program has to know:
+
+* **Every answer is ready by the next instruction.** The unit recomputes whatever a write
+  changes on its own fast clock (the divide in 36 of its clocks, the trig block in about 85),
+  against some 110 between one 6502 write and the next instruction's read. There is no busy
+  flag to poll.
+* **T is in 65536ths of a turn** (`$4000` a quarter turn, counterclockwise when Y points up);
+  the angle reads the same way, and the length is that of (X, Y) in X's and Y's units. A turned
+  vector that would not fit in 16 bits is clamped.
+* **Signed mode is one bit for the multiplier and the divider together.** The remainder takes
+  the sign of N. Dividing by zero reads a quotient of `$FFFFFFFF` and the remainder N's low 16
+  bits, and `$043D` says so. The square root is always unsigned.
+* **Only the 6502's read of `$043E` steps the random generator** (xorshift32, seeded a byte at
+  a time; a seed of 0 becomes 1). MARIA's reads do not reach it, nor do reads of `$0420-$042F`
+  -- but a dummy read does: `STA $0420,X` reads its target before writing it, so an indexed
+  store landing on `$043E` steps the generator once more than the program may expect.
+
+`cart.py` reports the unit, the simulator runs it, and the disassembler names its registers by
+direction. `python tools/astromath.py --cart test.a78` writes a self-checking test cartridge:
+1,785 answers from every part of the unit compared with the model's, the screen green if all
+agree and red if not, each answer stored at `$1900` (the expected ones are in its ROM) and the
+number that differed at `$80-$81`. `newgame.py --astromath` starts a project that uses it.
 
 ## RIOT
 

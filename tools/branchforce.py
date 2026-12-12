@@ -31,6 +31,7 @@ the game never reaches. `--truth` measures how often that happens against a long
 Slow in Python; a few hundred frames and a few hundred forks is the practical size.
 """
 import argparse
+import copy
 import os
 import sys
 import zlib
@@ -135,7 +136,8 @@ def snapshot(bus, cpu, pc):
             "ram": zlib.compress(bytes(bus.ram), 1), "bank": bus.bank,
             "maria": dict(bus.maria), "ctrl": bus.ctrl, "dpph": bus.dpph,
             "dppl": bus.dppl, "frame": bus.frame, "vblank": bus.vblank,
-            "cycles": cpu.cycles}
+            "cycles": cpu.cycles,
+            "am": copy.deepcopy(bus.am)}           # the AstroCart math unit, or None
 
 
 def restore(cart, snap, drive, observer):
@@ -149,6 +151,7 @@ def restore(cart, snap, drive, observer):
     cpu.a, cpu.x, cpu.y, cpu.s, cpu.p = snap["regs"]
     cpu.pc = snap["pc"]
     cpu.cycles = snap["cycles"]
+    bus.am = copy.deepcopy(snap["am"])
     cpu.obs = bus.obs = observer
     observer.attach(bus, cpu)
     return bus, cpu
