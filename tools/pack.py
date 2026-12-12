@@ -42,7 +42,6 @@ unpacker several times the size. --report shows both formats and zlib for your o
 """
 import argparse
 import io
-import os
 import sys
 import zlib
 

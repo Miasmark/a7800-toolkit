@@ -78,7 +78,6 @@ then on at each artifact phase, as PNGs in the output folder.
 """
 import argparse
 import os
-import struct
 import subprocess
 import sys
 import tempfile
