@@ -319,7 +319,7 @@ def main():
     ap.add_argument("rom")
     ap.add_argument("-c", "--config")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     ap.add_argument("--blocks", help="write annotation blocks here")
     ap.add_argument("--manifest", help="write the asset manifest here")
     ap.add_argument("--ram", metavar="DUMP",

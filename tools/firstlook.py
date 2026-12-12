@@ -51,6 +51,7 @@ sys.path.insert(0, HERE)
 
 import cart as cartlib      # noqa: E402
 import capture              # noqa: E402
+import boards               # noqa: E402
 
 PROBES = os.path.join(ROOT, "probes")
 
@@ -174,8 +175,9 @@ def strings_found(c, limit=12):
     return out, {"strings": len(found)}
 
 
-def static_assets(rom):
-    p = subprocess.run([sys.executable, os.path.join(HERE, "assets.py"), rom],
+def static_assets(rom, mapper=None):
+    p = subprocess.run([sys.executable, os.path.join(HERE, "assets.py"), rom]
+                       + (["--mapper", mapper] if mapper else []),
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     text = p.stdout.decode("utf-8", "replace").strip().splitlines()
     keep = [l for l in text if l.strip()][:40]
@@ -326,8 +328,11 @@ def parse_regs_text(text):
 class Screen(object):
     """Rebuild what MARIA draws from a RAM dump, the registers, and the ROM."""
 
-    def __init__(self, c, ram, d, mram=None):
+    def __init__(self, c, ram, d, mram=None, board=None):
         import dlwalk
+        # a Souper or SN Cart board (tools/boards.py) answers MARIA's fetches from the
+        # cartridge itself: the Souper can show her RAM or a character window instead of ROM
+        self.board = board
         # MARIA fetches lists and graphics from its own half of a bankset cartridge, and from
         # its own 16K of RAM at $4000 when the cartridge has bank RAM
         self.c, self.d, self.dlwalk = c.for_maria(), d, dlwalk
@@ -351,6 +356,8 @@ class Screen(object):
             return self.ram[addr - 0x1800]
         if self.mram is not None and 0x4000 <= addr < 0x8000:
             return self.mram[addr - 0x4000]
+        if self.board is not None and addr >= 0x4000:
+            return self.board.maria_read(addr)
         sp = self.c.space_of(addr, bank=self.d.get("bank"))
         return self.c.byte(sp, addr) if sp else 0
 
@@ -646,7 +653,8 @@ def merge_code(rom, out, c, log, rep):
     import init as initmod
     doc = initmod.build(c, rom)
     parsed = dyn.parse_log(io.open(log, encoding="utf-8").read())
-    merged, lines = dyn.apply(rom, doc, parsed, "exectrace.log")
+    merged, lines = dyn.apply(rom, doc, parsed, "exectrace.log",
+                              low=getattr(c, "_low_arg", None), mapper=getattr(c, "_mapper_arg", None))
     if merged is None:
         return ["The merge failed: " + "; ".join(lines)]
     with io.open(ann, "w", encoding="utf-8") as f:
@@ -717,7 +725,8 @@ class SimEngine(object):
         if bus.dpph is None or (bus.ctrl & 0x60) != 0x40:
             return
         d = parse_regs_text(self._simprobe.regs_text(bus.frame, bus, {}, []))
-        scr = Screen(self.c, self._simprobe.ram_bytes(bus), d, bus.maria_ram())
+        scr = Screen(self.c, self._simprobe.ram_bytes(bus), d, bus.maria_ram(),
+                     getattr(bus, "board", None))
         try:
             objs = scr.objects()
         except Exception:                                    # noqa: BLE001
@@ -753,7 +762,7 @@ class SimEngine(object):
             d = parse_regs_text(snap["regs"])
             if "dll" not in d or d["dll"] is None:
                 continue
-            scr = Screen(self.c, snap["ram"], d, snap.get("mram"))
+            scr = Screen(self.c, snap["ram"], d, snap.get("mram"), snap.get("board"))
             img, why = scr.image()
             if img is None:
                 continue
@@ -785,7 +794,8 @@ class SimEngine(object):
         mram = snap.get("mram")
         if mram is not None:
             io.open(os.path.join(gdir, "mram.bin"), "wb").write(mram)
-        return describe_graphics(self.c, gdir, Screen(self.c, snap["ram"], d, mram), d, rep)
+        return describe_graphics(self.c, gdir, Screen(self.c, snap["ram"], d, mram,
+                                                      snap.get("board")), d, rep)
 
     def sprites(self, out, rep):
         gdir = os.path.join(out, "graphics")
@@ -831,13 +841,16 @@ def main(argv=None):
                          "needs MAME.")
     ap.add_argument("--mame")
     ap.add_argument("--rompath")
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"],
+                    help="override the header's mapper (an SN Cart demo whose header names "
+                         "none needs --mapper ace)")
     args = ap.parse_args(argv)
 
     rom = args.rom
     if not os.path.isfile(rom):
         sys.exit("firstlook: no such cartridge: %s" % rom)
     try:
-        c = cartlib.Cart(rom)
+        c = cartlib.Cart(rom, mapper=args.mapper)
     except (cartlib.UnknownMapper, cartlib.UnknownSpace) as e:
         sys.exit("firstlook: %s" % e)
     out = os.path.abspath(args.out or os.path.splitext(rom)[0] + "-firstlook")
@@ -853,7 +866,7 @@ def main(argv=None):
     sl, f = strings_found(c)
     rep.facts.update(f)
     rep.add("Text in the ROM", sl)
-    rep.add("What static analysis finds", static_assets(rom))
+    rep.add("What static analysis finds", static_assets(rom, args.mapper))
 
     steps = []
     engine = args.engine
@@ -904,7 +917,8 @@ def main(argv=None):
             import sim as _sim
             for note in (_sim.rule_break_notes(getattr(sim_engine, "bus", None))
                          + _sim.pokey_notes(getattr(sim_engine, "bus", None))
-                         + _sim.astromath_notes(getattr(sim_engine, "bus", None))):
+                         + _sim.astromath_notes(getattr(sim_engine, "bus", None))
+                         + boards.notes(getattr(sim_engine, "bus", None))):
                 rep.notes.append(note[0].upper() + note[1:] + ".")
             runs = [
                 ("music", "What it sounds like", lambda: sim_engine.music(out, rep)),

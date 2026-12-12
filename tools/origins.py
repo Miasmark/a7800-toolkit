@@ -235,7 +235,7 @@ def main(argv=None):
     ap.add_argument("-c", "--config", help="annotations file to add blocks to "
                                            "(written in place)")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     for p in (args.log, args.rom) + ((args.config,) if args.config else ()):

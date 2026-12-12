@@ -118,10 +118,8 @@ class Analyzer:
         got = self.cart.space_of(tgt, bank)
         if got is not None:
             return got
-        if cur_space.startswith("b"):
-            for start, end, kind, _arg in self.cart._region:
-                if start <= tgt < end and kind == "window":
-                    return cur_space
+        if cur_space.startswith("b") and self.cart.in_space(cur_space, tgt):
+            return cur_space                 # the same window (a board can have several)
         return None
 
     # -- the trace -----------------------------------------------------------
@@ -207,10 +205,8 @@ class Analyzer:
                 # Where a switch lives and what a written value means are the
                 # mapper's business, not this loop's. A linear cart has no
                 # switch at all, so a store into ROM there is just a store.
-                sw = self.cart.map.switch
                 if mn in m6502.STORES and mode in ("abs", "abx", "aby") \
-                        and operand is not None and sw is not None \
-                        and sw[0] <= operand <= sw[1]:
+                        and operand is not None and self.cart.map.is_switch(operand):
                     src = {"STA": a, "STX": x, "STY": y}.get(mn)
                     forced = self.cfg.banksw.get(fmt_loc(loc))
                     if isinstance(forced, list):
@@ -239,7 +235,8 @@ class Analyzer:
                             self.bankswitch[loc] = (sorted(seen_here)[0]
                                                     if len(seen_here) == 1
                                                     else sorted(seen_here))
-                            bank = sel
+                            # (a board with several windows moves only one per write)
+                            bank = self.cart.map.merge_bank(bank, sel)
 
                 # --- references ---
                 elif mode in ("abs", "abx", "aby", "ind", "zp", "zpx", "zpy",
@@ -589,6 +586,9 @@ class Emitter:
         if pk is not None and pk <= tgt < pk + 16:
             write = None if mn is None else (mn in m6502.STORES)
             return self.note(src[0], a7800.sym_for(tgt, ct, write), tgt)
+        # a Souper or SN Cart board's registers: write-only, so named only for a store
+        if mn in m6502.STORES and tgt in a7800.board_syms(self.cart.map.name):
+            return self.note(src[0], a7800.board_syms(self.cart.map.name)[tgt], tgt)
         # the AstroCart math unit ("ACM" in the header): the same, read side or write side
         if (getattr(self.cart, "astromath", False)
                 and a7800.ASTROMATH_BASE <= tgt < a7800.ASTROMATH_BASE + 0x20):
@@ -651,9 +651,9 @@ class Emitter:
             if kind == "fixed":
                 return [c._fixed_name(arg)]
             if kind == "window":
-                if cur_space.startswith("b"):
+                if cur_space.startswith("b") and c.in_space(cur_space, tgt):
                     return [cur_space]
-                return [x for x in c.spaces() if x.startswith("b")]
+                return [x for x in c.spaces() if x.startswith("b") and c.in_space(x, tgt)]
             return []                      # on-cart RAM: never a code label
         return []
 
@@ -796,12 +796,12 @@ class Emitter:
             b = an.bankswitch[loc]
             auto = "bank switch -> " + (
                 "restores the shadowed bank" if b == "keep" else
-                "bank %s (%s)" % ("/".join(map(str, b)),
+                "bank %s (%s)" % ("/".join(map(self.cart.map.bank_text, b)),
                                   "varies by caller"
                                   if len(self.an.bankseen.get(loc, ())) > 1
                                   else "from a table")
                 if isinstance(b, list) else
-                "bank %d" % b if b is not None else
+                "bank %s" % self.cart.map.bank_text(b) if b is not None else
                 "UNRESOLVED (value not a constant)")
             comment = (comment + "  " if comment else "") + auto
         if self.cycles:
@@ -1022,7 +1022,7 @@ def main():
     ap.add_argument("-o", "--outdir", default="src")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"],
                     help="what sits at $4000-$7FFF, when the header is wrong")
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"],
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"],
                     help="override the mapper the header declares")
     ap.add_argument("--ignore-lint", action="store_true",
                     help="disassemble even if annotations.py finds errors in the config")
@@ -1135,8 +1135,8 @@ def main():
             print("  %-10s -> %s" % (
                 fmt_loc(loc),
                 "restores shadow" if b == "keep" else
-                "banks %s (table)" % "/".join(map(str, b)) if isinstance(b, list) else
-                "bank %d" % b if b is not None else "UNRESOLVED"))
+                "banks %s (table)" % "/".join(map(cart.map.bank_text, b)) if isinstance(b, list) else
+                "bank %s" % cart.map.bank_text(b) if b is not None else "UNRESOLVED"))
     print("\nmost-referenced RAM addresses:")
     for a_, refs in sorted(an.ramrefs.items(), key=lambda kv: -len(kv[1]))[:40]:
         nm = cfg.ram.get(a_) or a7800.HW.get(a_) or ""

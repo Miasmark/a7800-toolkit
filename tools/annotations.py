@@ -51,7 +51,7 @@ KNOWN = ("entries", "labels", "comments", "headers", "ram", "banksw", "bankat",
 BLOCK_KEYS = ("loc", "end", "len", "type", "name", "note", "gfx", "wide")
 BLOCK_TYPES = ("bytes", "words", "text")
 SCHEMA = 1
-SPACE = re.compile(r"^(?:rom|[bf]\d+)$")
+SPACE = re.compile(r"^(?:rom|[bf]\d+|p\d+|b[ACDE]\d+)$")   # p and bA..bE: the SN Cart's 4K pages
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -98,7 +98,8 @@ def parse_loc(s):
     addr = addr[1:] if addr.startswith("$") else (
         addr[2:] if addr.lower().startswith("0x") else addr)
     if not SPACE.match(space):
-        raise ValueError("%r: the space must be `rom`, `fN` or `bN`" % s)
+        raise ValueError("%r: the space must be `rom`, `fN` or `bN` (or, on the SN Cart board, "
+                         "`pN` and `bAN`/`bCN`/`bDN`/`bEN`)" % s)
     try:
         return space, int(addr, 16)
     except ValueError:
@@ -120,7 +121,7 @@ def hardware_names():
     for table in (a7800.TIA, a7800.TIA_LOCKED, a7800.MARIA, a7800.RIOT):
         names |= set(table.values())
     for table in (a7800.POKEY_WRITE, a7800.POKEY_READ, a7800.ASTROMATH_WRITE,
-                  a7800.ASTROMATH_READ):
+                  a7800.ASTROMATH_READ, a7800.SOUPER_WRITE, a7800.ACE_WRITE):
         names |= set(table.values())
     return names
 

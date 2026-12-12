@@ -16,7 +16,16 @@ before doing anything that cares about ROM contents, including building patches.
 | 57 | region: bit 0 set means PAL |
 | 58 | save device: bit 0 high score cart, bit 1 SaveKey |
 | 59-61 | `ACM`: the AstroCart math unit at `$0420-$043F` (`hardware.md`) |
+| 64 | header v4 only: the mapper -- 0 linear, 1 SuperGame, 2 Activision, 3 Absolute, 4 Souper; 5 is the AstroCart core's number for the SN Cart board, which the spec does not give |
+| 65 | header v4 only: mapper options |
+| 66-67 | header v4 only: audio (POKEY placement, YM2151, Covox, ADPCM) |
+| 68-69 | header v4 only: which chips raise interrupts |
 | 100-127 | footer, usually `ACTUAL CART DATA STARTS HERE` |
+
+Bytes 64-69 mean nothing before version 4, and `cart.py` reads them only from a v4 header
+(the A78 header specification on 7800.8bitdev.org). The mapper byte decides only for Souper
+and the SN Cart; for the four older mappers the cart-type word still does, and in every v4
+image seen the two agree.
 
 A headerless dump is perfectly usable; you lose the mapper declaration and have
 to infer it from size, which is reliable for anything 48K or smaller.
@@ -131,8 +140,9 @@ listings, with both low banks reached and every switch site resolved.
   disassembly tooling is built on.
 * **SOUPER** (Rikki & Vikki) -- its own mapper plus extra hardware.
 
-`cart.py` recognises all three and refuses them with an explanation rather than
-producing a plausible, wrong layout.
+`cart.py` recognised all three and refused them with an explanation rather than
+producing a plausible, wrong layout. All three are laid out now: Activision and Bankset
+below, SOUPER under "Souper and the SN Cart" at the end of this file.
 
 ## POKEY
 
@@ -157,8 +167,8 @@ uses it: it is new hardware (2026), and the one game written for it so far is it
 *Historical figures.* Over the 1,309-image library, `cart.py` first laid out
 1,284 and refused 25 (Bankset, Activision, SOUPER, and two images whose declared
 size cannot be mapped at all), with no crashes. Activision, Bankset and 52K are
-now supported (next section), so only the "Still unsupported" list at the end of
-this file remains refused: four images in all. The larger library the README
+now supported (next section), and so are the last four (SOUPER, and the two SN Cart demos,
+which need `--mapper ace` because their headers name no mapper; the end of this file). The larger library the README
 quotes has not been re-tallied here. Three layouts were actively disputed by the
 reset probe -- two files whose names say "Overdump" and one prototype, which is
 the probe doing its job.
@@ -402,8 +412,68 @@ images, but **no image in the library boots far enough under emulation to
 confirm it by reading memory back**, so this one is inferred rather than
 established. `describe()` says so on the mapper line.
 
-## Still unsupported
+# Souper and the SN Cart
 
-* **SOUPER** (Rikki and Vikki, 2 images) — its own mapper plus extra hardware.
-* **512K flat** (SN Cart demos, 2 images) — declares no mapper bits at a size
-  that cannot be linear.
+The two layouts the toolkit refused last. Both boards do more than switch banks, so
+`cart.py` lays out what the CPU sees and `tools/boards.py` models the rest; the simulator
+asks `boards.py` for every read and write at `$4000` and up, MARIA's fetches included.
+Both models were checked against the AstroCart MiSTer core's RTL in Icarus Verilog
+(`python tools/boards.py --rtl souper.v --count 60000 --seed 1` and `--core <checkout> --count
+60000 --seed 2`), with no difference in 36,138 Souper reads and 38,290 SN Cart reads; the selftest replays saved transcripts
+(`tests/golden/souper-rtl.txt`, `ace-rtl.txt`).
+
+## Souper (Rikki & Vikki) -- cart-type bit `$1000`, or v4 mapper 4
+
+Osman Celimli's board, from his own Verilog (`souper.v`, 2015, zlib licence):
+
+| CPU | what |
+|---|---|
+| `$4000-$7FFF` | 16K of the board's 32K RAM; with mode bit 2, `$4000-$5FFF` fixed and `$6000`/`$7000` each any 4K of it |
+| `$8000-$BFFF` | the window: any of 32 16K banks (`b0`-`b31`) |
+| `$C000-$FFFF` | the last bank (`f31`) |
+
+Any write to `$8000-$FFFF` is a register write, chosen by the address's low three bits:
+0 the bank, 1 and 2 the character windows, 3 the mode, 4 and 5 the RAM banks, 7 the
+BupChip's command port. So only a store to `$8000` (or `$8008` ...) switches banks, and
+the disassembler treats the others as stores: `STA SOUPER_AUDIO`, `STA SOUPER_MODE`.
+
+What MARIA sees can differ. With mode bit 0 her fetches from `$4000-$7FFF` and `$C000-$FFFF`
+read the RAM; with bit 1, `$8000-$9FFF` reads the last bank and `$A000-$BFFF` one of two
+2K character windows. Rikki & Vikki turns both on, keeps its display lists and graphics in
+the board's RAM, and draws in a 320 read mode -- which `mariapix.py` does not decode, so its
+rebuilt screens are blank where MAME would show them. The census counts what MARIA drew
+through the board's map, not the CPU's.
+
+The **BupChip** is firmware on an ARM, playing samples from a block appended to the image
+after the declared ROM size (it starts `ARSC`, 216,928 bytes on Rikki & Vikki). `cart.py`
+keeps that block out of the ROM (`Cart.tail`) and `build.py` puts it back, so the image
+still rebuilds exactly. Nothing here plays it; the simulator logs each command. A game
+writes `$8007` twice per command so the request line makes one whole pulse, and the player
+takes the byte from the second write (the core's `cart.sv`) -- Rikki & Vikki does exactly
+that, `$00`, `$40`, `$DF` in its first seconds.
+
+## The SN Cart -- v4 mapper 5 (the AstroCart core's number)
+
+| CPU | what |
+|---|---|
+| `$4000-$7FFF` | 16K of 32K RAM; `$FFFF` bit 0 picks which, bits 1 and 2 force RAM address bits 8 and 9 low |
+| `$8000`, `$9000`, `$B000`, `$F000` | file pages 0, 1, 3 and 7, always (`p0`, `p1`, `p3`, `p7`) |
+| `$A000`, `$C000`, `$E000` | windows showing any of pages 0-63 |
+| `$D000` | a window showing any of pages 0-127 |
+
+Pages are 4K. A window moves when a page number is written to its base address exactly:
+the board decodes all twelve low bits, so `$A001` is nothing. Power-up is the linear map
+(A=2, C=4, D=5, E=6). A windowed page's space is named for its window as well as its page --
+`bD70` is page 70 at `$D000` -- because the same page reads at a different address in each
+window; the bank the tools carry is the four windows packed into one number, and the
+disassembler's listing says `bank switch -> bank D=70`.
+
+D7:D6 of a write to `$A000`, `$C000` or `$E000` turn on a read transform for that window:
+each 256-byte run reads backwards and the data lines are permuted, so a sprite comes out
+mirrored left to right (mode 1 for 160A, 2 for 160B, 3 for the 320 modes). The layout
+ignores it; the simulator does not. The board also has a Covox DAC at `$0430` and an
+SN76489 at `$043F`; the simulator logs both (neither is played).
+
+The two SN Cart demos in the library are 512K with no cart-type bits, and the one seen is a
+v4 header with byte 64 left at 0, so nothing says which board they are for. `cart.py`
+refuses them and says to pass `--mapper ace` (or to set byte 64 to 5, as the core reads it).

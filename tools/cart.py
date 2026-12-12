@@ -101,8 +101,20 @@ def read_header(raw):
         "save_savekey": bool(h[58] & 2),
         # the AstroCart math unit at $0420-$043F (tools/astromath.py): "ACM" in bytes 59-61
         "astromath": h[59:62] == b"ACM",
+        # header v4 adds a mapper byte and three more fields (the A78 header spec on
+        # 7800.8bitdev.org); before v4 these bytes mean nothing, so they are None
+        "mapper": h[64] if h[0] >= 4 else None,
+        "mapper_options": h[65] if h[0] >= 4 else None,
+        "audio": int.from_bytes(h[66:68], "big") if h[0] >= 4 else None,
+        "irq": int.from_bytes(h[68:70], "big") if h[0] >= 4 else None,
         "footer": h[100:128].rstrip(b"\0").decode("latin1"),
     }
+
+
+# header v4's byte 64. The spec defines 0-4; 5 is the AstroCart MiSTer core's number for
+# the SN Cart board (its rtl/cart.sv), which no spec gives yet.
+V4_MAPPERS = {0: "linear", 1: "supergame", 2: "activision", 3: "absolute", 4: "souper",
+              5: "ace"}
 
 
 # ----------------------------------------------------------------- the mappers
@@ -135,6 +147,7 @@ class Mapper(object):
     note = ""
     window_banks = None      # banks the window can show; None means all of them
     first_window = 0         # the file bank the window's value 0 selects
+    page = BANK              # how many bytes a bank is (the SN Cart board's are 4K)
 
     def __init__(self, nbanks):
         self.nbanks = nbanks
@@ -154,6 +167,20 @@ class Mapper(object):
         if lo <= addr <= hi:
             return self.first_window + value % self.nwindow
         return None
+
+    def is_switch(self, addr):
+        """Whether a store to `addr` selects a bank (on most mappers, anywhere in `switch`)."""
+        return self.switch is not None and self.switch[0] <= addr <= self.switch[1]
+
+    def bank_text(self, bank):
+        """A bank as a listing should print it."""
+        return str(bank)
+
+    def merge_bank(self, old, sel):
+        """The bank in force after a switch that selected `sel` while `old` was in force.
+        One window: the new selection is all there is. (The SN Cart board has four, and a
+        write moves only one of them.)"""
+        return sel
 
 
 class Linear(Mapper):
@@ -311,14 +338,106 @@ class Activision(Mapper):
         return None
 
 
+class Souper(Mapper):
+    """Rikki & Vikki's board: SuperGame-shaped for the CPU, with RAM low and 32 banks.
+
+        $4000-$7FFF   on-cart RAM (16K of 32K; the board can bank its top 8K)
+        $8000-$BFFF   the window: any of the 32 16K banks
+        $C000-$FFFF   the last bank
+
+    Unlike a SuperGame, only a write whose address ends in 0 ($8000, $8008, ...) picks
+    the bank: the low three address bits choose one of eight registers, and the others
+    are the character windows, the mode, the RAM banks and the BupChip's command port.
+    What MARIA sees can differ from all of this -- tools/boards.py has the board in
+    full, transcribed from souper.v, and the simulator uses it.
+    """
+    name = "souper"
+    switch = (0x8000, 0xFFFF)
+
+    def regions(self):
+        return [(0x4000, 0x8000, "ram", None),
+                (0x8000, 0xC000, "window", None),
+                (0xC000, 0x10000, "fixed", self.nbanks - 1)]
+
+    def is_switch(self, addr):
+        return 0x8000 <= addr <= 0xFFFF and addr & 7 == 0
+
+    def bank_from_write(self, addr, value):
+        if 0x8000 <= addr <= 0xFFFF and addr & 7 == 0:
+            return (value & 0x1F) % self.nbanks
+        return None
+
+
+class ACE(Mapper):
+    """The SN Cart board (the AstroCart core's "ACE", header v4 byte 64 = 5): 4K pages.
+
+        $4000-$7FFF   on-cart RAM (16K of 32K)
+        $8000 $9000   file pages 0 and 1, fixed
+        $A000         window A: pages 0-63
+        $B000         file page 3, fixed
+        $C000         window C: pages 0-63
+        $D000         window D: pages 0-127
+        $E000         window E: pages 0-63
+        $F000         file page 7, fixed
+
+    A window moves when a page number is written to its base address exactly ($C000,
+    not $C001). Power-up is the linear map (A=2, C=4, D=5, E=6), so the first 32K
+    reads like an ordinary 32K cartridge. Banks here are 4K pages, and a windowed
+    page's space is named for its window as well, `bD70` being page 70 at $D000:
+    one page can be seen through several windows, at a different address in each.
+
+    The bank the tools carry is the four windows packed into one int (boards.ace_pack),
+    a window the trace has not seen written being "not known". Writes to $A000, $C000
+    and $E000 can also turn on a read transform (the page reads mirrored); the layout
+    ignores it, the simulator does not -- see tools/boards.py.
+    """
+    name = "ace"
+    page = 0x1000
+    switch = (0xA000, 0xE000)
+    WINDOWS = (("A", 0xA000, 64), ("C", 0xC000, 64), ("D", 0xD000, 128), ("E", 0xE000, 64))
+
+    def regions(self):
+        return [(0x4000, 0x8000, "ram", None),
+                (0x8000, 0x9000, "fixed", (0x0000, "p0")),
+                (0x9000, 0xA000, "fixed", (0x1000, "p1")),
+                (0xA000, 0xB000, "window", "A"),
+                (0xB000, 0xC000, "fixed", (0x3000, "p3")),
+                (0xC000, 0xD000, "window", "C"),
+                (0xD000, 0xE000, "window", "D"),
+                (0xE000, 0xF000, "window", "E"),
+                (0xF000, 0x10000, "fixed", (0x7000, "p7"))]
+
+    def is_switch(self, addr):
+        return addr in (0xA000, 0xC000, 0xD000, 0xE000)
+
+    def window_pages(self, w):
+        n = dict((x, k) for x, _b, k in self.WINDOWS)[w]
+        return min(n, self.nbanks)
+
+    def bank_from_write(self, addr, value):
+        import boards
+        for w, base, n in self.WINDOWS:
+            if addr == base:
+                return boards.ace_pack({w: (value & (n - 1)) % self.nbanks})
+        return None
+
+    def bank_text(self, bank):
+        import boards
+        return " ".join("%s=%d" % (w, p) for w, p in boards.ace_unpack(bank).items()
+                        if p is not None) or "?"
+
+    def merge_bank(self, old, sel):
+        import boards
+        now = boards.ace_unpack(old)
+        for w, p in boards.ace_unpack(sel).items():
+            if p is not None:
+                now[w] = p
+        return boards.ace_pack(now)
+
+
 UNSUPPORTED = {
     0x2000: "Bankset: two parallel sets of banks, one seen by the CPU and one "
             "by MARIA, so a single address holds two different bytes.",
-    0x1000: "SOUPER (Rikki and Vikki): its own mapper plus extra hardware, "
-            "neither of which this module lays out. Two images in the library "
-            "set this bit, and the canonical a78 header source names it, so "
-            "the assignment is certain even though the layout is not "
-            "implemented.",
 }
 
 
@@ -330,6 +449,10 @@ def pick_mapper(size, header=None, mapper=None, low=None, bankset=False):
     depending on the same flags everything else uses.
     """
     nbanks = max(1, size // BANK)
+    if mapper is None and header and V4_MAPPERS.get(header.get("mapper")) in ("souper", "ace"):
+        # header v4's mapper byte wins over the cart-type word, as the spec says; for the
+        # four older mappers the two agree in every v4 image seen, so the word still decides
+        mapper = V4_MAPPERS[header["mapper"]]
     if mapper is None and header:
         flags = header["cart_type"]
         for bit, why in UNSUPPORTED.items():
@@ -337,7 +460,9 @@ def pick_mapper(size, header=None, mapper=None, low=None, bankset=False):
                 continue
             if flags & bit:
                 raise UnknownMapper(why)
-        if flags & 0x0100:
+        if flags & 0x1000:
+            mapper = "souper"
+        elif flags & 0x0100:
             mapper = "activision"
         elif flags & 0x0200:
             mapper = "absolute"
@@ -364,7 +489,16 @@ def pick_mapper(size, header=None, mapper=None, low=None, bankset=False):
         # bigger images are almost always SuperGame.
         mapper = "linear" if size <= BANK else "supergame"
     if mapper == "linear":
+        if size == 512 * 1024 and header and not header["cart_type"] and not header.get("mapper"):
+            raise UnknownMapper(
+                "512K with no mapper bits and no v4 mapper byte. Every image like this seen "
+                "so far is an SN Cart demo: if this is one, pass mapper='ace' (--mapper ace), "
+                "or set header byte 64 to 5 with the version at 4, as the AstroCart core reads it")
         return Linear(size)
+    if mapper == "souper":
+        return Souper(nbanks)
+    if mapper == "ace":
+        return ACE(max(1, size // ACE.page))
     if mapper == "supergame":
         return SuperGame(nbanks, low or "none")
     if mapper == "absolute":
@@ -412,6 +546,13 @@ class Cart(object):
         self.info = read_header(raw)
         if self.info is not None:
             self.header_bytes, raw = raw[:128], raw[128:]
+        # Rikki & Vikki carries the BupChip's samples after its ROM: a block that starts
+        # with "ARSC" at 128 + the header's ROM size (the AstroCart core loads it from
+        # there). It is not ROM, and counting it as ROM would get the banks wrong.
+        self.tail = b""
+        n = (self.info or {}).get("rom_size", 0)
+        if n and len(raw) > n and raw[n:n + 4] == b"ARSC":
+            raw, self.tail = raw[:n], raw[n:]
         self.side = side
         self.bankset = bool((self.info or {}).get("cart_type", 0) & 0x2000)
         if self.bankset:
@@ -556,6 +697,8 @@ class Cart(object):
         for start, end, kind, bank in self._region:
             if kind == "fixed":
                 out.append(self._fixed_name(bank))
+            elif kind == "window" and bank:          # one of several windows: bA5, bD70
+                out.extend("b%s%d" % (bank, i) for i in range(self.map.window_pages(bank)))
             elif kind == "window":
                 first = self.map.first_window
                 out.extend("b%d" % i for i in range(first, first + self.map.nwindow))
@@ -583,7 +726,7 @@ class Cart(object):
         for _start, _end, kind, arg in self._region:
             if kind == "fixed" and self._fixed_name(arg) == space:
                 return self._fixed_offset(arg)
-        return self.bank_of(space) * BANK
+        return self.bank_of(space) * self.map.page
 
     def space_of(self, addr, bank=None):
         """The space holding CPU `addr`, given which bank is in the window."""
@@ -592,6 +735,12 @@ class Cart(object):
                 continue
             if kind == "fixed":
                 return self._fixed_name(b)
+            if kind == "window" and b:           # several windows: the bank is all of them
+                if bank is None:
+                    return None
+                import boards
+                p = boards.ace_unpack(bank)[b]
+                return None if p is None else "b%s%d" % (b, p)
             if kind == "window":
                 return None if bank is None else "b%d" % bank
             return None                      # RAM: not ROM, no space
@@ -601,7 +750,9 @@ class Cart(object):
         for start, end, kind, b in self._region:
             if kind == "fixed" and self._fixed_name(b) == space:
                 return start, end
-            if kind == "window" and space.startswith("b"):
+            if kind == "window" and b and space[:2] == "b" + b and space[2:].isdigit():
+                return start, end
+            if kind == "window" and not b and space[:1] == "b" and space[1:].isdigit():
                 return start, end
         # A bare KeyError here is useless. The usual cause is a dump whose
         # header understates the mapping -- Midnight Mutants' European release
@@ -625,7 +776,9 @@ class Cart(object):
         return end - start
 
     def bank_of(self, space):
-        return 0 if space == "rom" else int(space[1:])
+        if space == "rom":
+            return 0
+        return int(space[2:] if space[1:2].isalpha() else space[1:])   # bD70 is page 70
 
     # -- reading ------------------------------------------------------------
     def _offset(self, space, addr):
@@ -745,13 +898,18 @@ class Cart(object):
                          % (h["cart_type"],
                             ("  " + ", ".join(h["flags"])) if h["flags"] else ""))
             lines.append("  region      %s" % h["region"])
+            if h.get("mapper") is not None:
+                lines.append("  v4 mapper   %d (%s)%s"
+                             % (h["mapper"], V4_MAPPERS.get(h["mapper"], "not defined"),
+                                "  -- the AstroCart core's number, not in the spec"
+                                if h["mapper"] == 5 else ""))
         if isinstance(self.map, Linear):
             lines.append("  mapper      linear, %dK, no banking"
                          % (len(self.rom) // 1024))
         else:
             lines.append("  mapper      %s, %d bank%s of %dK%s"
                          % (self.map.name, self.nbanks,
-                            "" if self.nbanks == 1 else "s", BANK // 1024,
+                            "" if self.nbanks == 1 else "s", self.map.page // 1024,
                             "  (%s)" % self.map.note if self.map.note else ""))
         for start, end, kind, b in self._region:
             if kind == "fixed":
@@ -759,6 +917,9 @@ class Cart(object):
                     what = "file $%05X, space %s" % (b[0], b[1])
                 else:
                     what = "bank %d, space %s" % (b, self._fixed_name(b))
+            elif kind == "window" and b:
+                n = self.map.window_pages(b)
+                what = "window %s: pages 0-%d, spaces b%s0-b%s%d" % (b, n - 1, b, b, n - 1)
             elif kind == "window":
                 n, f0 = self.map.nwindow, self.map.first_window
                 what = "banks %d-%d, spaces b%d-b%d" % (f0, f0 + n - 1, f0, f0 + n - 1)
@@ -772,6 +933,15 @@ class Cart(object):
                             if pk == 0x4000 else ""))
         if self.astromath:
             lines.append("  math unit   $0420-$043F  (AstroCart: header bytes 59-61 \"ACM\")")
+        if self.map.name == "souper":
+            lines.append("  registers   $8000-$8007  (bank, character A/B, mode, RAM banks, "
+                         "$8007 the BupChip's command port)")
+        if self.map.name == "ace":
+            lines.append("  sound       Covox $0430, SN76489 $043F")
+            lines.append("  RAM bank    $FFFF  (bit 0 the 16K, bits 1-2 force RAM A8/A9 low)")
+        if self.tail:
+            lines.append("  after ROM   %d bytes, \"%s\" block (the BupChip's samples; not ROM)"
+                         % (len(self.tail), self.tail[:4].decode("latin1")))
         v = self.vectors()
         lines.append("  vectors     NMI $%04X  RESET $%04X  IRQ $%04X"
                      % (v["NMI"], v["RESET"], v["IRQ"]))

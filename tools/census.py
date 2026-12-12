@@ -53,6 +53,7 @@ import m6502  # noqa: E402
 import sim  # noqa: E402
 import simprobe  # noqa: E402
 import branchforce  # noqa: E402
+import boards  # noqa: E402
 
 EXEC, READ, GFX, UNRUN, BLOCK, FILL, COPY, DARK, FORCED = range(1, 10)
 NAMES = {EXEC: "executed", READ: "read as data", GFX: "fetched by MARIA",
@@ -132,7 +133,13 @@ class CensusCollector(simprobe.Collector):
     # -- MARIA
     def _mark(self, addr, bank):
         addr &= 0xFFFF
-        if addr >= 0x4000:
+        board = getattr(self.bus, "board", None)
+        if addr >= 0x4000 and board is not None:
+            # a Souper or SN Cart board decides which ROM byte (or RAM) MARIA's fetch reaches
+            loc = boards.rom_loc(self.cart, board, addr)
+            if loc is not None:
+                self.gfx.add(loc)
+        elif addr >= 0x4000:
             # MARIA reads its own half of a bankset cartridge (named m<space>)
             maria = self.cart.for_maria()
             sp = maria.space_of(addr, bank)
@@ -149,7 +156,8 @@ class CensusCollector(simprobe.Collector):
             return
         import firstlook
         d = firstlook.parse_regs_text(simprobe.regs_text(bus.frame, bus, {}, []))
-        scr = firstlook.Screen(self.cart, simprobe.ram_bytes(bus), d)
+        scr = firstlook.Screen(self.cart, simprobe.ram_bytes(bus), d,
+                               board=getattr(bus, "board", None))
         bank = bus.bank
         try:
             zones = list(scr.zones())
@@ -587,6 +595,7 @@ def build(rom, frames, explore, config=None, merge=(), mapper=None, low=None,
             notes.extend(sim.rule_break_notes(b_))
             notes.extend(sim.pokey_notes(b_))
             notes.extend(sim.astromath_notes(b_))
+            notes.extend(boards.notes(b_))
     stats = [s for s in stats if s]
     if stats:
         notes.append("forcing the untaken side of branches (branchforce.py) ran %d paths "
@@ -872,7 +881,7 @@ def main(argv=None):
                     help="union an earlier census (repeatable); coverage only grows")
     ap.add_argument("--handover", metavar="LOG")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     args = ap.parse_args(argv)
     if not os.path.isfile(args.rom):
         sys.exit("census: no such file: %s" % args.rom)

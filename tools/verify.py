@@ -37,7 +37,7 @@ def main():
     ap.add_argument("-d", "--dir", default="src")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"],
                     help="what sits at $4000-$7FFF, when the header is wrong")
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"],
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"],
                     help="override the mapper the header declares")
     args = ap.parse_args()
 

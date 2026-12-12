@@ -525,7 +525,7 @@ def main(argv=None):
                     help="a dataread.log from simprobe.py: bytes the run read as data that "
                          "the listing prints as instructions become data blocks")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     ap.add_argument("--adopt-forced", action="store_true",
                     help="also make entries of code only a forced branch reached (a proposal: "
                          "the run never took that path, and about a quarter of what forcing "

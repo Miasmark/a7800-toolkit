@@ -25,7 +25,7 @@ def main():
     ap.add_argument("-d", "--dir", default="src")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"],
                     help="what sits at $4000-$7FFF, when the header is wrong")
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"],
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"],
                     help="override the mapper the header declares")
     ap.add_argument("-o", "--out", default="build/rebuilt.a78")
     args = ap.parse_args()
@@ -75,7 +75,7 @@ def main():
     image = cart.to_file_order(image)         # an (OM) Activision file is stored in the other order
     if mcart is not None:
         image += b"".join(mbanks[b] for b in range(mcart.nbanks))
-    out = (cart.header_bytes or b"") + image
+    out = (cart.header_bytes or b"") + image + getattr(cart, "tail", b"")   # (a BupChip sample block)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     open(args.out, "wb").write(out)
 

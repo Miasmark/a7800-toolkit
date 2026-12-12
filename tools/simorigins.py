@@ -213,7 +213,7 @@ def main(argv=None):
     ap.add_argument("--frames", type=int, default=300)
     ap.add_argument("--no-drive", action="store_true")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     args = ap.parse_args(argv)
     if not os.path.isfile(args.rom):
         sys.exit("simorigins: no such file: %s" % args.rom)

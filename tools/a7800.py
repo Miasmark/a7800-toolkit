@@ -186,9 +186,26 @@ def astromath_syms(write=None):
     return out
 
 
-def sym_for(addr, cart_type=0, write=None, astromath=False):
+# The two boards tools/boards.py models answer stores of their own. Write-only, every one:
+# a read of these addresses is ROM (or, at $0430/$043F, nothing at all).
+SOUPER_WRITE = {0x8000: "SOUPER_BANK", 0x8001: "SOUPER_CHR_A", 0x8002: "SOUPER_CHR_B",
+                0x8003: "SOUPER_MODE", 0x8004: "SOUPER_EXRAM_V", 0x8005: "SOUPER_EXRAM_D",
+                0x8007: "SOUPER_AUDIO"}
+ACE_WRITE = {0x0430: "COVOX", 0x043F: "SN76489", 0xA000: "ACE_WIN_A", 0xC000: "ACE_WIN_C",
+             0xD000: "ACE_WIN_D", 0xE000: "ACE_WIN_E", 0xFFFF: "ACE_RAM"}
+
+
+def board_syms(mapper_name):
+    """The store-side register names of a Souper or SN Cart board ({} for any other mapper)."""
+    return {"souper": SOUPER_WRITE, "ace": ACE_WRITE}.get(mapper_name, {})
+
+
+def sym_for(addr, cart_type=0, write=None, astromath=False, board=None):
     """A name for a hardware address, POKEY and the AstroCart math unit included when the cart
-    has them."""
+    has them, and a Souper or SN Cart board's registers (`board`: the mapper's name) for a
+    store."""
+    if write and addr in board_syms(board):
+        return board_syms(board)[addr]
     base = pokey_base(cart_type)
     if base is not None and base <= addr < base + 16:
         return pokey_syms(base, write)[addr]

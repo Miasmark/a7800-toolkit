@@ -282,6 +282,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cart as cart_module
 import m6502
 import astromath
+import boards
 import pokeychip
 
 # Flags
@@ -404,6 +405,11 @@ class Bus(object):
                 self.pokeys.add(base + r)
         # the AstroCart math unit at $0420-$043F, when the header asks for it ("ACM")
         self.am = astromath.AstroMath() if getattr(cart, "astromath", False) else None
+        # a board that does more than switch banks (Souper, the SN Cart): every read and write
+        # at $4000 and up goes through it, and MARIA's fetches too (tools/boards.py)
+        self.board = boards.board_for(cart, frame=lambda: self.frame)
+        if self.board is not None:
+            self.bank = self.board.bank
 
     RIOT_BIAS = 1       # cycles from the write that starts the timer to the first count (fitted)
 
@@ -440,6 +446,8 @@ class Bus(object):
             return self.am.read(a - 0x0420)
         if a in self.pokeys and not (self.rom_over_pokey and self.cart.space_of(a, self.bank)):
             return self.pk[a & ~0x0F].read(a & 0x0F, self.cpu_cycles())
+        if self.board is not None and a >= 0x4000:
+            return self.board.cpu_read(a)
         if a >= self.rom_low:
             sp = self.cart.space_of(a, self.bank)
             if sp is not None:
@@ -507,6 +515,16 @@ class Bus(object):
         if self.mram is not None and a >= 0xC000:
             self.mram[a - 0xC000] = v         # the CPU writing MARIA's RAM
             return
+        if self.board is not None:
+            if a >= 0x4000:
+                self.board.cpu_write(a, v)
+                if self.cart.map.is_switch(a):
+                    self.bank = self.board.bank
+                    if self.obs is not None:
+                        self.obs.bank_switch(a, v, self.bank)
+                return
+            if self.board.kind == "ace" and self.board.sound_write(a, v):
+                return                        # the SN Cart's Covox and SN76489: logged on the board
         if a >= 0x8000 and self.cart.nbanks > 1:
             b = self.cart.map.bank_from_write(a, v)
             if b is not None:
@@ -657,6 +675,8 @@ class Bus(object):
         f = fold(a & 0xFFFF)
         if 0x1800 <= f <= 0x27FF:
             return self.ram[f]
+        if self.board is not None and (a & 0xFFFF) >= 0x4000:
+            return self.board.maria_read(a & 0xFFFF)     # Souper can show MARIA something else
         if self.mcart is not None and a >= self.rom_low:
             if self.mram is not None and 0x4000 <= a < 0x8000:
                 return self.mram[a - 0x4000]

@@ -16,6 +16,7 @@ people called out.
 | `$0140-$01FF` | RAM -- **mirror of `$2140-$21FF`** (the 6502's stack) |
 | `$0280-$02FF` | RIOT I/O -- joysticks, console switches, timers |
 | `$0420-$043F` | the AstroCart math unit, when the cartridge has one (below) |
+| `$0430`, `$043F` | on an SN Cart board: a Covox DAC and an SN76489, both write-only (`cartridges.md`) |
 | `$0480-$04FF` | RIOT RAM |
 | `$1800-$27FF` | the 4K RAM block |
 | `$2800-$3FFF` | mirrors of RAM |

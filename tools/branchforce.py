@@ -137,7 +137,9 @@ def snapshot(bus, cpu, pc):
             "maria": dict(bus.maria), "ctrl": bus.ctrl, "dpph": bus.dpph,
             "dppl": bus.dppl, "frame": bus.frame, "vblank": bus.vblank,
             "cycles": cpu.cycles,
-            "am": copy.deepcopy(bus.am)}           # the AstroCart math unit, or None
+            "am": copy.deepcopy(bus.am),           # the AstroCart math unit, or None
+            # a Souper or SN Cart board: its registers and its RAM (tools/boards.py)
+            "board": bus.board.snapshot() if getattr(bus, "board", None) is not None else None}
 
 
 def restore(cart, snap, drive, observer):
@@ -145,6 +147,9 @@ def restore(cart, snap, drive, observer):
     cpu = sim.CPU(bus)
     bus.ram[:] = zlib.decompress(snap["ram"])
     bus.bank = snap["bank"]
+    if snap.get("board") is not None:
+        bus.board = snap["board"].snapshot()
+        bus.board.frame = lambda: bus.frame
     bus.maria = dict(snap["maria"])
     bus.ctrl, bus.dpph, bus.dppl = snap["ctrl"], snap["dpph"], snap["dppl"]
     bus.frame, bus.vblank = snap["frame"], snap["vblank"]
@@ -355,7 +360,7 @@ def main(argv=None):
     ap.add_argument("--no-explore", action="store_true",
                     help="drive with fire taps only, not the joystick and switches")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     args = ap.parse_args(argv)
     if not os.path.isfile(args.rom):
         sys.exit("branchforce: no such file: %s" % args.rom)

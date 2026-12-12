@@ -130,7 +130,7 @@ def main():
     ap.add_argument("rom")
     ap.add_argument("-o", "--out", default="annotations.json")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     ap.add_argument("--force", action="store_true",
                     help="overwrite an existing annotations file")
     ap.add_argument("--dynamic", metavar="LOG",

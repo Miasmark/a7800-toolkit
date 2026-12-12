@@ -5313,6 +5313,205 @@ def t_astromath():
             "without ACM; names by direction; the listing rebuilds" % (compared, len(expect)))
 
 
+def _board_image(code, org, at, size, header, data=(), tail=b""):
+    """A cartridge image for t_boards: `code` assembled at `org` and placed at file offset
+    `at`, the reset vector pointing at it, `data` (offset, bytes) poked in, then the header."""
+    import asm
+    rom = bytearray(size)
+    body = asm.Assembler().assemble(code.splitlines())
+    rom[at:at + len(body)] = body
+    vec = at + (0xFFFA - org)
+    rom[vec:vec + 6] = bytes([org & 0xFF, org >> 8] * 3)
+    for off, b in data:
+        rom[off:off + len(b)] = b
+    return bytes(header) + bytes(rom) + tail
+
+
+def _header(version, title, size, ctype, mapper=0):
+    h = bytearray(128)
+    h[0] = version
+    h[1:10] = b"ATARI7800"
+    h[17:17 + len(title)] = title
+    h[49:53] = size.to_bytes(4, "big")
+    h[53:55] = ctype.to_bytes(2, "big")
+    h[55] = h[56] = 1
+    h[64] = mapper if version >= 4 else 0
+    h[100:128] = b"ACTUAL CART DATA STARTS HERE"
+    return h
+
+
+def t_boards():
+    """boards.py: the Souper and SN Cart board models give the core's RTL answers (saved
+    transcripts of souper.v and of cart.sv as an SN Cart, in Icarus Verilog); the header picks
+    each (cart-type bit 12, v4 mapper byte 5) and a 512K image with neither says how to ask for
+    the SN Cart; Rikki & Vikki's "ARSC" sample block is kept out of the ROM and put back by a
+    rebuild; the simulator runs a program on each board -- banks, RAM banking, the BupChip's
+    paired commands, MARIA's Souper fetches, the SN Cart's windows, its mirrored read, its RAM
+    bank, Covox and SN76489 -- and branchforce's copies carry the board; the disassembler
+    follows each switch (one window of four on the SN Cart), names the registers, does not
+    take $8007 for a switch, and the listing rebuilds the image."""
+    import boards
+    import branchforce
+    import sim
+    import cart as cart_module
+    import annotations
+    for name in ("souper-rtl.txt", "ace-rtl.txt"):
+        n, bad = boards.replay(io.open(os.path.join(ROOT, "tests", "golden", name)).read()
+                               .splitlines())
+        assert n > 900 and not bad, (name, bad[:3])
+    # the SN Cart's transform: 160A pixels reversed, 160B pixels swapped, 320 bits reversed
+    assert boards.ace_swap(0b11100100, 1) == 0b00011011
+    assert boards.ace_swap(0b11100100, 2) == 0b10110001
+    assert boards.ace_swap(0b11100000, 3) == 0b00000111 and boards.ace_swap(0x5A, 0) == 0x5A
+    assert boards.ace_unpack(boards.ace_pack({"D": 70})) == {"A": None, "C": None, "D": 70,
+                                                              "E": None}
+    assert annotations.SPACE.match("bD70") and annotations.SPACE.match("p7")
+    d = tempfile.mkdtemp(prefix="boards-")
+    try:
+        # ---- Souper: a program in the last bank
+        souper_code = """
+    .org $C000
+reset:
+    SEI
+    CLD
+    LDX #$FF
+    TXS
+    LDA #$05
+    STA $8000
+    LDA $8000
+    STA $2200
+    LDA #$07
+    STA $8003
+    LDA #$03
+    STA $8004
+    LDA #$AB
+    STA $6000
+    LDA #$11
+    STA $8007
+    STA $8007
+    LDA #$22
+    STA $8007
+    STA $8007
+    LDA #$42
+    STA $8001
+    JSR $8010
+loop:
+    JMP loop
+"""
+        rom = os.path.join(d, "souper.a78")
+        size = 512 * 1024
+        io.open(rom, "wb").write(_board_image(
+            souper_code, 0xC000, 31 * 0x4000, size, _header(3, b"Souper test", size, 0x1000),
+            data=[(5 * 0x4000, b"\x55"), (5 * 0x4000 + 0x10, b"\xEA\x60"),
+                  (0x21000 + 0x0305, b"\x99")],
+            tail=b"ARSC" + bytes(12)))
+        c = cart_module.Cart(rom)
+        assert c.map.name == "souper" and c.nbanks == 32 and len(c.rom) == size
+        assert len(c.tail) == 16 and "\"ARSC\" block" in c.describe()
+        bus = sim.run(c, 5)
+        b = bus.board
+        assert bus.read(0x2200) == 0x55 and b.bank == 5 and bus.bank == 5
+        assert b.ram[0x3000] == 0xAB and bus.read(0x6000) == 0xAB      # RAM bank 3 at $6000
+        assert [v for _f, v in b.commands] == [0x11, 0x22] and len(b.writes7) == 4
+        # MARIA, with Souper fetches and the character remap on: $C000 is the RAM, $8000 the
+        # last bank, $A305 (and $B305) character window A: register 1 = $42, page $21
+        assert bus.mem(0xC000) == b.ram[0] and bus.mem(0x8000) == 0x78
+        assert bus.mem(0xA305) == 0x99 and bus.mem(0xB305) == 0x99 and bus.read(0xA305) == 0
+        assert "2 commands" in boards.notes(bus)[1]
+        snap = branchforce.snapshot(bus, sim.CPU(bus), 0xC000)
+        before = b.ram[0x3000]
+        b.ram[0x3000] ^= 0xFF
+
+        class Quiet(object):
+            def attach(self, bus, cpu):
+                pass
+        rb, _ = branchforce.restore(c, snap, False, Quiet())
+        assert rb.board.bank == 5 and rb.board.ram[0x3000] == before
+        ann = os.path.join(d, "souper.json")
+        run_tool("init.py", rom, "-o", ann)
+        out = run_tool("disasm.py", rom, "-c", ann, "-o", os.path.join(d, "ssrc"))
+        # one switch site ($8000); the four stores to $8007 and the rest are registers
+        assert out.count("-> bank 5") == 1 and "UNRESOLVED" not in out, out[-800:]
+        listing = io.open(os.path.join(d, "ssrc", "f31.asm"), encoding="utf-8").read()
+        assert "STA       SOUPER_AUDIO" in listing and "STA       SOUPER_MODE" in listing
+        assert "NOP" in io.open(os.path.join(d, "ssrc", "b5.asm"), encoding="utf-8").read()
+        out = run_tool("build.py", rom, "-d", os.path.join(d, "ssrc"), "-o",
+                       os.path.join(d, "s2.a78"))
+        assert "identical to reference ROM: YES" in out, out[-300:]
+        # ---- the SN Cart: a program in file page 7, at $F000
+        ace_code = """
+    .org $F000
+reset:
+    SEI
+    CLD
+    LDX #$FF
+    TXS
+    LDA #$46
+    STA $D000
+    LDA $D000
+    STA $2200
+    JSR $D010
+    LDA #$49
+    STA $A000
+    LDA $A000
+    STA $2201
+    LDA #$01
+    STA $FFFF
+    LDA #$5A
+    STA $4000
+    LDA #$80
+    STA $0430
+    LDA #$9F
+    STA $043F
+    STA $A001
+loop:
+    JMP loop
+"""
+        rom = os.path.join(d, "ace.a78")
+        io.open(rom, "wb").write(_board_image(
+            ace_code, 0xF000, 0x7000, size, _header(4, b"SN Cart test", size, 0, mapper=5),
+            data=[(0x46000, b"\x77"), (0x46010, b"\xEA\x60"), (0x90FF, b"\xE4")]))
+        c = cart_module.Cart(rom)
+        assert c.map.name == "ace" and c.nbanks == 128 and c.info["mapper"] == 5
+        assert "v4 mapper   5 (ace)" in c.describe() and "bD127" in c.spaces()
+        assert c.bank_of("bD70") == 70 and c.file_offset("bD70", 0xD000) == 0x46000
+        bus = sim.run(c, 5)
+        b = bus.board
+        assert bus.read(0x2200) == 0x77                     # page 70 at $D000
+        assert bus.read(0x2201) == 0x1B                     # page 9 at $A000, mode 1: $E4 mirrored
+        assert b.reg["A"] == 0x49 and b.ram_reg == 1 and b.ram[0x4000] == 0x5A
+        assert [v for _f, v in b.covox] == [0x80]
+        assert [v for _f, v in b.sn] == [0x9F]
+        assert boards.ace_unpack(bus.bank)["D"] == 70
+        assert bus.read(0x8000) == c.rom[0] and bus.read(0xB000) == c.rom[0x3000]
+        ann = os.path.join(d, "ace.json")
+        run_tool("init.py", rom, "-o", ann)
+        out = run_tool("disasm.py", rom, "-c", ann, "-o", os.path.join(d, "asrc"))
+        # two switch sites; STA $A001 is not one (the board decodes all twelve low bits)
+        assert "-> bank D=70" in out and "-> bank A=9" in out and "UNRESOLVED" not in out, \
+            out[-800:]
+        assert "NOP" in io.open(os.path.join(d, "asrc", "bD70.asm"), encoding="utf-8").read()
+        listing = io.open(os.path.join(d, "asrc", "p7.asm"), encoding="utf-8").read()
+        assert "STA       COVOX" in listing and "STA       SN76489" in listing
+        out = run_tool("build.py", rom, "-d", os.path.join(d, "asrc"), "-o",
+                       os.path.join(d, "a2.a78"))
+        assert "identical to reference ROM: YES" in out, out[-300:]
+        # the same image with no mapper anywhere: refused, with the way to ask for the board
+        plain = os.path.join(d, "plain.a78")
+        raw = io.open(rom, "rb").read()
+        io.open(plain, "wb").write(raw[:64] + b"\0" + raw[65:])
+        try:
+            cart_module.Cart(plain)
+            raise AssertionError("a 512K image with no mapper was laid out")
+        except cart_module.UnknownMapper as e:
+            assert "--mapper ace" in str(e)
+        assert cart_module.Cart(plain, mapper="ace").map.name == "ace"
+    finally:
+        shutil.rmtree(d, True)
+    return ("the RTL's answers (%s); both boards run, switch, and rebuild from their listings"
+            % "souper.v and cart.sv")
+
+
 def t_artifacttest():
     """artifacttest.py: the committed cartridge is what it builds, it is signed,
     and its display lists, walked as MARIA walks them in 320A mode, draw every
@@ -6468,6 +6667,7 @@ def main():
     r.check("bankset rules", t_bankset_rules)
     r.check("pokey chip", t_pokeychip)
     r.check("AstroCart math unit", t_astromath)
+    r.check("Souper and SN Cart boards", t_boards)
     r.check("MCP server", t_mamemcp)
     r.check("BIOS skip", t_bios_skip)
     r.check("playback offset", t_playback_args)

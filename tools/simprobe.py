@@ -98,7 +98,9 @@ class Collector(sim.Observer):
             return None
         sp = self.kind[page]
         if sp is None:
-            sp = "b%d" % self.bus.bank
+            sp = self.bus.cart.space_of(addr & 0xFFFF, self.bus.bank)   # the window's bank now
+            if sp is None:
+                return None
         return (sp, addr & 0xFFFF)
 
     def _finish(self):
@@ -111,6 +113,8 @@ class Collector(sim.Observer):
         mram = self.bus.maria_ram()
         if mram is not None:
             self.snaps[frame]["mram"] = mram     # the cartridge RAM MARIA sees at $4000
+        if getattr(self.bus, "board", None) is not None:
+            self.snaps[frame]["board"] = self.bus.board.snapshot()   # Souper / SN Cart
         self._cur = None
 
     def finish(self):
@@ -460,7 +464,7 @@ def main(argv=None):
                     help="also write pcprof.log: cycles spent at each address, for pcmap.py")
     ap.add_argument("--no-dma-steal", dest="steal", action="store_false")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     args = ap.parse_args(argv)
     if not os.path.isfile(args.rom):
         sys.exit("simprobe: no such file: %s" % args.rom)

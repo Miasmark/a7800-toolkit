@@ -65,9 +65,12 @@ def cart_info():
             spaces.append({"name": c._fixed_name(arg), "start": start,
                            "end": end, "kind": "fixed"})
         elif kind == "window":
-            for i in range(c.map.first_window, c.map.first_window + c.map.nwindow):
-                spaces.append({"name": "b%d" % i, "start": start, "end": end,
-                               "kind": "window"})
+            # (a board with several windows names its spaces for the window: bA5, bD70)
+            names = ([s for s in c.spaces() if c._region_of_space(s) == (start, end)] if arg else
+                     ["b%d" % i for i in range(c.map.first_window,
+                                               c.map.first_window + c.map.nwindow)])
+            for name in names:
+                spaces.append({"name": name, "start": start, "end": end, "kind": "window"})
         else:
             spaces.append({"name": "(ram)", "start": start, "end": end,
                            "kind": "ram"})
@@ -85,6 +88,7 @@ def cart_info():
         "pokeys": ["$%04X" % b for b in c.pokeys()],
         "chip": "pokey" if c.pokeys() else "tia",
         "astromath": bool(getattr(c, "astromath", False)),
+        "after_rom": len(getattr(c, "tail", b"")),      # Rikki & Vikki's BupChip samples
         "spaces": spaces,
         "vectors": {k: "$%04X" % v for k, v in c.vectors().items()},
         "warnings": list(c.warnings),

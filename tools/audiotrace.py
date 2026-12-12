@@ -821,7 +821,7 @@ def main():
     ap.add_argument("rom")
     ap.add_argument("-c", "--config")
     ap.add_argument("--low", choices=["none", "ram", "bank6", "rom"])
-    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute"])
+    ap.add_argument("--mapper", choices=["linear", "supergame", "absolute", "souper", "ace"])
     ap.add_argument("--bytes", type=int, default=16,
                     help="how much of each table to show")
     ap.add_argument("--signature", action="store_true",
