@@ -107,7 +107,7 @@ account above.
 |---|---|---|
 | `$20` | `BACKGRND` | border and background colour |
 | `$21-$23`, `$25-$27`, `$29-$2B`, `$2D-$2F`, `$31-$33`, `$35-$37`, `$39-$3B`, `$3D-$3F` | `P0C1`..`P7C3` | eight palettes of three colours (write-only; high nibble hue, low nibble luminance); colour 0 is the background. The gaps are WSYNC, MSTAT, DPPH, DPPL, CHARBASE, OFFSET and CTRL |
-| `$24` | `WSYNC` | write to stall until the next scanline |
+| `$24` | `WSYNC` | write to stall until the next scanline: MARIA pulls SALLY's **RDY** (not HALT, which is DMA's), so the instruction's writes finish first and an `INC WSYNC` waits one line, like `STA` (`tools/wsynctest.py`) |
 | `$28` | `MSTAT` | read: bit 7 set during vertical blank |
 | `$2C`, `$30` | `DPPH`, `DPPL` | where the DLL is. **Write-only** |
 | `$34` | `CHARBASE` | high byte for character (indirect) mode |

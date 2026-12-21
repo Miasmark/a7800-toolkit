@@ -960,6 +960,14 @@ class CPU(object):
                 obs.data_read(a)
                 return b.read(a)
 
+        def rmw():
+            # A read-modify-write on an NMOS 6502 writes its target twice: the value it read,
+            # then the new one (MAME's core does the same). Whatever a write sets off -- WSYNC,
+            # a bank switch, a POKEY or Souper register -- happens twice.
+            v = rd()
+            b.write(a, v)
+            return v
+
         if mn == "LDA":
             self.a = self.setzn(rd())
         elif mn == "LDX":
@@ -1009,9 +1017,9 @@ class CPU(object):
         elif mn == "CPY":
             self.compare(self.y, rd())
         elif mn == "INC":
-            b.write(a, self.setzn(rd() + 1))
+            b.write(a, self.setzn(rmw() + 1))
         elif mn == "DEC":
-            b.write(a, self.setzn(rd() - 1))
+            b.write(a, self.setzn(rmw() - 1))
         elif mn == "INX":
             self.x = self.setzn(self.x + 1)
         elif mn == "INY":
@@ -1021,7 +1029,7 @@ class CPU(object):
         elif mn == "DEY":
             self.y = self.setzn(self.y - 1)
         elif mn in ("ASL", "LSR", "ROL", "ROR"):
-            v = self.a if mode == "acc" else rd()
+            v = self.a if mode == "acc" else rmw()
             if mn == "ASL":
                 c, v = (v >> 7) & 1, (v << 1) & 0xFF
             elif mn == "LSR":
@@ -1087,10 +1095,63 @@ class CPU(object):
             self.pc = self.word(0xFFFE)
         elif mn == "NOP":
             pass
+        # The stable undocumented opcodes, as an NMOS 6502 (and so SALLY) runs them. Each
+        # read-modify-write one writes its target like INC does, so `DCP WSYNC` stalls the CPU
+        # and `ISC` on a POKEY register reaches the chip. (They were all NOPs here, which
+        # invented a machine where those writes never happen.)
+        elif mn == "SLO":
+            v = rmw()
+            self.p = (self.p & ~C) | (C if v & 0x80 else 0)
+            v = (v << 1) & 0xFF
+            b.write(a, v)
+            self.a = self.setzn(self.a | v)
+        elif mn == "RLA":
+            v = rmw()
+            c = 1 if self.p & C else 0
+            self.p = (self.p & ~C) | (C if v & 0x80 else 0)
+            v = ((v << 1) | c) & 0xFF
+            b.write(a, v)
+            self.a = self.setzn(self.a & v)
+        elif mn == "SRE":
+            v = rmw()
+            self.p = (self.p & ~C) | (v & 1)
+            v >>= 1
+            b.write(a, v)
+            self.a = self.setzn(self.a ^ v)
+        elif mn == "RRA":
+            v = rmw()
+            c = 0x80 if self.p & C else 0
+            self.p = (self.p & ~C) | (v & 1)
+            v = (v >> 1) | c
+            b.write(a, v)
+            self.adc(v)
+        elif mn == "DCP":
+            v = (rmw() - 1) & 0xFF
+            b.write(a, v)
+            self.compare(self.a, v)
+        elif mn == "ISC":
+            v = (rmw() + 1) & 0xFF
+            b.write(a, v)
+            self.sbc(v)
+        elif mn == "LAX":
+            self.a = self.x = self.setzn(rd())
+        elif mn == "SAX":
+            b.write(a, self.a & self.x)
+        elif mn == "ANC":
+            self.a = self.setzn(self.a & rd())
+            self.p = (self.p & ~C) | (C if self.a & 0x80 else 0)
+        elif mn == "ALR":
+            v = self.a & rd()
+            self.p = (self.p & ~C) | (v & 1)
+            self.a = self.setzn(v >> 1)
+        elif mn == "SBX":
+            v = (self.a & self.x) - rd()
+            self.p = (self.p & ~C) | (C if v >= 0 else 0)
+            self.x = self.setzn(v & 0xFF)
         else:
-            pass                          # undocumented: treated as a NOP
+            pass                          # the unstable undocumented ones: treated as a NOP
         if extra and mn in ("LDA", "LDX", "LDY", "ADC", "SBC", "AND", "ORA",
-                            "EOR", "CMP"):
+                            "EOR", "CMP", "LAX"):
             cyc += extra
         self.cycles += cyc
 
@@ -1297,7 +1358,10 @@ def run(cart, frames, region="ntsc", drive=False, nmi=True, quiet=False,
             if cpu.jammed is not None:
                 bus.jammed = cpu.jammed          # the program has stopped itself
             if bus.wsync:
-                # WSYNC: the CPU is halted until the start of the next scanline
+                # WSYNC: MARIA pulls RDY low until the start of the next scanline. RDY stops
+                # only a read cycle, so the CPU finishes the instruction's writes first -- an
+                # INC WSYNC writes $24 twice and waits one line -- which is why the wait is
+                # taken here, after the whole instruction (DMA is what uses HALT)
                 bus.wsync = False
                 n = int((cpu.cycles - base) // CYCLES_PER_LINE) + 1
                 cpu.cycles = max(cpu.cycles, base + n * CYCLES_PER_LINE)

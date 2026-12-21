@@ -5157,6 +5157,99 @@ def t_regress():
     return "two expanded jobs and a grep verdict; a changed verdict fails --against"
 
 
+def t_wsynctest():
+    """wsynctest.py: the committed cartridge is what it builds and is signed; in the simulator
+    every one of its sixteen ways of writing WSYNC costs one line per instruction, the stores
+    and the read-modify-writes alike (RDY stops only a read, so an RMW's two writes both land
+    before the wait), the undocumented DCP, ISC and SLO included, and the bars are all green."""
+    import sign7800
+    import sim
+    import wsynctest as W
+    import cart as cart_module
+    d = tempfile.mkdtemp(prefix="wsynctest-")
+    try:
+        rom = os.path.join(d, "wsynctest-7800.a78")
+        W.build_cart(rom)
+        built = io.open(rom, "rb").read()
+        committed = os.path.join(ROOT, "tests", "carts", "wsynctest-7800.a78")
+        assert io.open(committed, "rb").read() == built, (
+            "tests/carts/wsynctest-7800.a78 is stale: python tools/wsynctest.py --cart "
+            "tests/carts/wsynctest-7800.a78")
+        assert sign7800.verify(built[128:])
+        bus = sim.run(cart_module.Cart(rom), 5)
+        assert bus.read(W.DONE) == 0x5A
+        ticks = [bus.read(W.RES + i) for i in range(len(W.TESTS))]
+        assert len(set(ticks)) == 1 and 13 <= ticks[0] <= 16, W.report(ticks)
+        assert [bus.read(W.VERDICT + i) for i in range(len(W.TESTS))] == [1] * len(W.TESTS)
+        assert bus.read(W.NOTONE) == 0
+        assert [bus.read(W.COLOURS + i) for i in range(len(W.TESTS))] == [W.GREEN] * len(W.TESTS)
+        # the cartridge's own thresholds: a second line per instruction reads red
+        assert W.verdict(ticks[0]) == 1 and W.verdict(2 * ticks[0] - 1) == 2
+        # a read-modify-write writes its target twice, the old value first (INC, then the
+        # undocumented DCP), run from RAM at $1800 on a bus that records its writes
+        b = sim.Bus(cart_module.Cart(rom))
+        cpu = sim.CPU(b)
+        seen, write = [], b.write
+        b.write = lambda addr, v: (seen.append((addr, v)), write(addr, v))
+        b.ram[0x1800:0x1806] = bytes([0xEE, 0x00, 0x19, 0xC7, 0x24, 0xEA])
+        b.ram[0x1900], b.ram[0x24] = 0x41, 0x10
+        cpu.pc = 0x1800
+        cpu.step()
+        cpu.step()
+        assert seen == [(0x1900, 0x41), (0x1900, 0x42), (0x24, 0x10), (0x24, 0x0F)], seen
+    finally:
+        shutil.rmtree(d, True)
+    return "%d ways of writing WSYNC, one line each in the simulator (%d ticks for %d)" % (
+        len(W.TESTS), ticks[0], W.REPEAT)
+
+
+def t_wsync_mame():
+    """The WSYNC test cartridge under MAME: its four stores take one line per instruction, and
+    says which model this MAME has for a read-modify-write on WSYNC -- one line (RDY, as the
+    hardware) or two (the CPU stopped straight after the first of its two writes, as the Atari
+    fork did before its Wsync branch; MAME 0.264 parks the CPU the same way)."""
+    import capture
+    import wsynctest as W
+    exe = capture.find_mame()
+    cart = os.path.join(ROOT, "tests", "carts", "wsynctest-7800.a78")
+    roms = capture.find_rompath(cart) if exe else None
+    if not (exe and roms):
+        return None
+    ver = mame_version(exe)
+    if ver is not None and ver < MAME_OLDEST:
+        return None
+    work = tempfile.mkdtemp(prefix="mame-wsync-")
+    try:
+        addrs = ",".join("%04X" % (W.RES + i) for i in range(len(W.TESTS))) + ",%04X" % W.DONE
+        out = subprocess.run(
+            [exe, "a7800"] + capture.bios_args() + [
+                "-rompath", roms, "-cart", cart, "-video", "none", "-sound", "none",
+                "-skip_gameinfo", "-nothrottle", "-seconds_to_run", "12",
+                "-autoboot_script", os.path.join(ROOT, "probes", "peek.lua")],
+            cwd=work, timeout=300, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=dict(os.environ, XDG_RUNTIME_DIR=work, SDL_AUDIODRIVER="dummy",
+                     A7800_PEEK_FRAMES="600", A7800_PEEK_ADDRS=addrs)
+        ).stdout.decode("utf-8", "replace")
+    finally:
+        shutil.rmtree(work, True)
+    line = next((l for l in out.splitlines() if l.startswith("frame 600:")), None)
+    assert line, "peek.lua printed nothing: " + out[-300:]
+    vals = [int(tok.split("=")[1]) for tok in line.split()[2:]]
+    ticks, done = vals[:-1], vals[-1]
+    assert done == 0x5A, "the cartridge did not finish (DONE=%d): %s" % (done, line)
+    v = [W.verdict(t) for t in ticks]
+    stores = [i for i, t in enumerate(W.TESTS) if t[2] == "store"]
+    rmw = [i for i in range(len(W.TESTS)) if i not in stores]
+    assert all(v[i] == 1 for i in stores), "\n".join(W.report(ticks))
+    assert len(set(v[i] for i in rmw)) == 1 and v[rmw[0]] in (1, 2), "\n".join(W.report(ticks))
+    which = "this MAME" + (" (%s)" % _fmt_ver(ver) if ver is not None else "")
+    if v[rmw[0]] == 1:
+        return which + (" holds the CPU on RDY: a read-modify-write on WSYNC takes one line, "
+                        "as the hardware")
+    return which + (" takes TWO lines for a read-modify-write on WSYNC: it stops the CPU after "
+                    "the first of the two writes (the old model; the hardware takes one)")
+
+
 def t_mame_palette():
     """palette.py carries MAME's colour table, and A7800_PALETTE switches to it."""
     import palette
@@ -6668,6 +6761,7 @@ def main():
     r.check("pokey chip", t_pokeychip)
     r.check("AstroCart math unit", t_astromath)
     r.check("Souper and SN Cart boards", t_boards)
+    r.check("WSYNC test cartridge", t_wsynctest)
     r.check("MCP server", t_mamemcp)
     r.check("BIOS skip", t_bios_skip)
     r.check("playback offset", t_playback_args)
@@ -6715,6 +6809,7 @@ def main():
     r.check("probes under MAME", lambda: t_probes_mame(args.rom))
     r.check("workbench with MAME", t_workbench_mame)
     r.check("pixel formats vs MAME", t_pixel_formats)
+    r.check("WSYNC vs MAME", t_wsync_mame)
 
     n_ok = sum(1 for x in r.rows if x[1] == PASS)
     n_skip = sum(1 for x in r.rows if x[1] == SKIP)
