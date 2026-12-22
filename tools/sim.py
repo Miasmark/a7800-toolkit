@@ -186,6 +186,12 @@ each zone's scanlines instead of charging it in one lump at the zone boundary
 is unambiguously closer to the hardware, and it moves the score by a factor of
 sixty. The two distributions differ by 17 cycles a frame out of 2,350.
 
+(2026-12-21: "bit 12 suppresses" was the old holey rule, which decided each zone once on
+its objects' base addresses and bit 12 alone. MARIA checks every fetch's own address, and a
+hole needs A15 as well, so graphics at `$1C00` are never in one and those zones now pay in
+full. The figures in this section were measured before that fix and have not been
+re-measured; docs/hardware.md has the rule.)
+
 That is the useful finding, and it is about the instrument rather than the
 simulator: **the score is chaotic with respect to timing.** 6.3% does not mean
 six per cent of the way there. It means a particular arrangement of a broken
@@ -368,6 +374,10 @@ class Bus(object):
         self.drive = drive
         self.obs = None                 # an observer, or None
         self.maria = {}                 # MARIA register -> last value written
+        # VBLANK's line (242 NTSC, 292 PAL; run() sets it for the region): the latest zone
+        # start whose DLL entry MARIA still fetches, on her last line of DMA (dma_lines - 1).
+        # Entries starting later are never read. Not her last DMA line itself. See zone_walk().
+        self.dma_lines = 242
         self.cpu_cycles = lambda: 0     # set by CPU.__init__
         # where cartridge ROM starts (a 52K image reaches down to $3000) and which ranges are
         # RAM on the cartridge: reads and writes there are memory, not ROM
@@ -556,7 +566,6 @@ class Bus(object):
 
 
     MAX_ZONES = 32
-    MAX_LINES = 250
 
     # Measured DMA costs, in CPU cycles. Same numbers as tools/dmabudget.py (its "fork"
     # timing: the a7800 fork's MARIA, which current MAME now has) and docs/hardware.md; see
@@ -567,51 +576,130 @@ class Bus(object):
     DMA_HOLE_LINE, DMA_HOLE_OBJ = 0.988, 0.510     # a holey zone: the first-hole penalty
     DMA_LINE_CAP = 108.62                          # MARIA's DMA limit: no scanline costs more
 
-    def zone_cost(self, dl, lines, flags=0):
-        """CPU cycles MARIA steals drawing one zone.
+    @staticmethod
+    def holey(a, flags):
+        """Whether holey DMA drops a graphics fetch from `a` in a zone whose DLL byte 0 is
+        `flags`: with bit 6 (H16) set, when A15 and A12 are both set; with bit 5 (H8), when A15
+        and A11 are; with both, either. Nothing below $8000 is ever a hole, and the zone's
+        height plays no part: the names say what the bits are for, not what MARIA reads."""
+        a &= 0xFFFF
+        if not (a & 0x8000):
+            return False
+        return bool((flags & 0x40 and a & 0x1000) or (flags & 0x20 and a & 0x0800))
+
+    @classmethod
+    def first_hole(cls, a, w, flags):
+        """The first of an object's `w` bytes, fetched from `a` on, that is a hole, or None.
+        Whether a fetch is a hole changes only at a 2K boundary, and an object is at most 32
+        bytes, so it can cross one at most (the carry out of the low byte counts)."""
+        if cls.holey(a, flags):
+            return 0
+        x = ((a | 0x07FF) + 1) - a
+        if x < w and cls.holey(a + x, flags):
+            return x
+        return None
+
+    def dl_objects(self, dl):
+        """The objects of the display list at `dl`, as MARIA reads them:
+        [(five_byte, indirect, graphics_address, width), ...]."""
+        out, i = [], 0
+        for _ in range(32):
+            b1 = self.mem_dl((dl + i + 1) & 0xFFFF)
+            if b1 == 0:
+                break
+            lo = self.mem_dl((dl + i) & 0xFFFF)
+            hi = self.mem_dl((dl + i + 2) & 0xFFFF)
+            if (b1 & 0x1F) == 0:                      # five-byte entry
+                w = 32 - (self.mem_dl((dl + i + 3) & 0xFFFF) & 0x1F)
+                out.append((True, bool(b1 & 0x20), (hi << 8) | lo, w))
+                i += 5
+            else:
+                out.append((False, False, (hi << 8) | lo, 32 - (b1 & 0x1F)))
+                i += 4
+        return out
+
+    def line_cost(self, objs, flags, off, bpc, charbase):
+        """CPU cycles MARIA's DMA takes on one scanline of a zone: `objs` from dl_objects,
+        `off` the line's offset (it counts down to 0 on the zone's last line), `bpc` the bytes
+        a character takes (CTRL bit 4), `charbase` CHARBASE's page. Not the zone's own cost.
+
+        Holey DMA is decided per fetch, on the address MARIA puts on the bus: the graphics
+        address plus the offset times 256 for a direct object, so the lines of one zone
+        differ and an object can run into a hole partway along; the character's page
+        (CHARBASE plus the offset) for an indirect one, so a character list anywhere is never
+        a hole -- MARIA reads it without the offset, and no reference checks that fetch. Only
+        the character's first byte is tested, as in MAME: the openFPGA core also tests the
+        second byte of a two-byte character, which differs only for character $FF on a page
+        just below a 2K boundary. The first hole costs one fetch and ends the object, as the
+        schematic-derived cores do (MAME instead skips the hole and fetches the bytes after
+        it; no measurement here tells the two apart, since every holey object measured was
+        in the hole throughout).
+        A direct object's first hole is DMA_HOLE_OBJ, fitted on the fork; an indirect one's
+        is a whole character, its list byte and its graphics (6 or 9 MARIA clocks, the
+        Guide's revised Appendix 3), which the fork charged as 3. See docs/hardware.md."""
+        c, holed = self.DMA_LINE, 0
+        page = ((charbase + off) & 0xFF) << 8
+        for five, chars, ga, w in objs:
+            if chars:
+                if self.holey(page, flags):
+                    holed += 1
+                    c += self.DMA_OBJ + self.DMA_FIVE + bpc * self.DMA_BYTE
+                else:
+                    c += self.DMA_OBJ + self.DMA_FIVE + w * (1 + bpc) * self.DMA_BYTE
+                continue
+            x = self.first_hole((ga + (off << 8)) & 0xFFFF, w, flags) if flags & 0x60 else None
+            if x is not None:
+                holed += 1
+                w = x
+            c += self.DMA_OBJ + w * self.DMA_BYTE + (self.DMA_FIVE if five else 0)
+        if holed:
+            c += self.DMA_HOLE_LINE + self.DMA_HOLE_OBJ * holed
+        return min(c, self.DMA_LINE_CAP)
+
+    def zone_line_costs(self, dl, lines, flags=0):
+        """CPU cycles MARIA steals drawing one zone: (total, [each scanline's, top line first]).
 
         MARIA draws by DMA and halts the 6502 while it does. A simulator that
         ignores that hands the game two to three times the CPU the hardware
         gives it, which does not look like a timing bug -- everything still
         runs, just with the balance between the main loop and the interrupt
         handlers completely wrong.
+
+        Each line pays for its own objects (line_cost), and the zone's DLL fetch, and a
+        display interrupt's DMA_DLI, are shared evenly among its lines, so a zone without
+        holes steals exactly what it did before holes were decided per line. CHARBASE and CTRL
+        are the values in force when this is called, the frame's start in run(): a display
+        interrupt that moves CHARBASE between a holey and a non-holey page mid-frame is not
+        followed (exact for any character set below $8000, which is never a hole).
         """
-        holey16 = bool(flags & 0x40)
-        per_line = self.DMA_LINE
-        holes = 0
-        i = 0
-        for _ in range(32):
-            b1 = self.mem_dl((dl + i + 1) & 0xFFFF)
-            if b1 == 0:
-                break
-            lo = self.mem_dl((dl + i) & 0xFFFF)
-            if (b1 & 0x1F) == 0:                      # five-byte entry
-                hi = self.mem_dl((dl + i + 2) & 0xFFFF)
-                w = 32 - (self.mem_dl((dl + i + 3) & 0xFFFF) & 0x1F)
-                five, chars = True, bool(b1 & 0x20)
-                i += 5
-            else:
-                hi = self.mem_dl((dl + i + 2) & 0xFFFF)
-                w = 32 - (b1 & 0x1F)
-                five, chars = False, False
-                i += 4
-            # Holey DMA drops the graphics fetch when address bit 12 is set,
-            # measured; the entry is still read, so the object costs its
-            # header and no pixels. See docs/hardware.md.
-            if holey16 and (((hi << 8) | lo) & 0x1000):
-                w = 0
-                holes += 1
-            if chars:
-                bpc = 2 if (self.ctrl & 0x10) else 1
-                per_line += (self.DMA_OBJ + self.DMA_FIVE
-                             + w * (1 + bpc) * self.DMA_BYTE)
-            else:
-                per_line += (self.DMA_OBJ + w * self.DMA_BYTE
-                             + (self.DMA_FIVE if five else 0))
-        if holes:
-            per_line += self.DMA_HOLE_LINE + self.DMA_HOLE_OBJ * holes
-        return (lines * min(per_line, self.DMA_LINE_CAP) + self.DMA_ZONE
-                + (self.DMA_DLI if (flags & 0x80) else 0))
+        objs = self.dl_objects(dl)
+        bpc = 2 if (self.ctrl & 0x10) else 1
+        charbase = self.maria.get(0x34, 0)
+        extra = self.DMA_ZONE + (self.DMA_DLI if (flags & 0x80) else 0)
+        if lines < 1:
+            return extra, []
+        if flags & 0x60:
+            per = [self.line_cost(objs, flags, lines - 1 - k, bpc, charbase)
+                   for k in range(lines)]
+        else:
+            per = [self.line_cost(objs, flags, 0, bpc, charbase)] * lines
+        if per.count(per[0]) == lines:
+            # every line the same: the zone's total, spread, as it always was
+            total = lines * per[0] + self.DMA_ZONE + (self.DMA_DLI if (flags & 0x80) else 0)
+            return total, [total / float(lines)] * lines
+        share = extra / float(lines)
+        per = [c + share for c in per]
+        return sum(per), per
+
+    def zone_cost(self, dl, lines, flags=0):
+        """CPU cycles MARIA steals drawing one zone, all its lines (zone_line_costs).
+
+        Until 2026-12-21 holes were decided once a zone, on each object's base address and
+        bit 12 alone (H16 only): that missed the line's offset, A15 and H8, and checked a
+        character list's own address. A game that keeps its character list at $5xxx under
+        H16 was charged for none of its characters, about half the DMA it pays.
+        """
+        return self.zone_line_costs(dl, lines, flags)[0]
 
     def break_rule(self, rule, a):
         n = self.rule_breaks.setdefault(rule, [0, a])
@@ -661,6 +749,12 @@ class Bus(object):
 
     def zones(self):
         """Walk the DLL the game built in RAM -> [(line_after_zone, dli, cost, height), ...].
+        zone_walk() is the same with each zone's per-line costs as a fifth field."""
+        return [(end, dli, cost, n) for end, dli, cost, n, _per in self.zone_walk()]
+
+    def zone_walk(self):
+        """Walk the DLL the game built in RAM ->
+        [(line_after_zone, dli, cost, height, [cost of each line, top first]), ...].
 
         Three bytes per zone: byte 0 is flags and the offset (scanlines minus
         one) in bits 3-0, then the display list address high and low. Bit 7 is
@@ -669,9 +763,25 @@ class Bus(object):
         runs ahead of the flagged zone's first line (docs/hardware.md); the line
         count matters, not just the flag.
 
-        Returns [] until the game has actually pointed MARIA somewhere, and
-        gives up on a list that runs past the screen or past MAX_ZONES: during
-        boot the pointer is often mid-write and the bytes are garbage.
+        The walk stops where MARIA's does. She reads entry k at the end of the DMA on
+        the last line of zone k-1, and her last DMA is on the line before VBLANK, line
+        `dma_lines` - 1 (`dma_lines` is VBLANK's line: 242 NTSC, 292 PAL). So the last entry
+        read is one whose zone starts on VBLANK's line, `dma_lines`: it draws nothing, so its
+        display list is not read and it costs only its entry's fetch (DMA_ZONE, and DMA_DLI
+        when flagged), but its interrupt comes just after VBLANK rises. A zone that starts
+        later is never read, raises nothing and costs nothing. (Until 2026-12-21 the walk
+        ran to line 250 on both regions, so on NTSC a list that ran on past the screen
+        raised interrupts from entries MARIA never reaches -- another screen's list, laid
+        out after this one's -- and on PAL a list stopped short.) A zone that runs past the
+        last DMA line is kept: its lines up to it are drawn.
+
+        Returns [] until the game has actually pointed MARIA somewhere, and gives up on a
+        list past MAX_ZONES: during boot the pointer is often mid-write and the bytes are
+        garbage. That limit is the simulator's, not MARIA's: a list of more than 32 zones
+        is cut at the 32nd, so its later zones raise no interrupt and steal nothing even
+        when they start before `dma_lines` (a PAL list of 8-line zones needs about 37). The
+        walk is bounded by `dma_lines` as well, so it would still end without the limit;
+        raising it is an owner item (docs/hardware.md, "Where MARIA stops reading the list").
         """
         if self.dpph is None or self.dppl is None:
             return []
@@ -689,15 +799,21 @@ class Bus(object):
             return []
         out, line = [], 0
         for z in range(self.MAX_ZONES):
+            if line > self.dma_lines:
+                break                    # MARIA reads no entry past this one
             b0 = self.mem_dl((addr + z * 3) & 0xFFFF)
             hi = self.mem_dl((addr + z * 3 + 1) & 0xFFFF)
             lo = self.mem_dl((addr + z * 3 + 2) & 0xFFFF)
             n = (b0 & 0x0F) + 1
+            if line >= self.dma_lines:
+                # fetched on the last DMA line, but no line DMA follows: the display list is
+                # never read (nor checked against the bankset rules)
+                cost = self.DMA_ZONE + (self.DMA_DLI if (b0 & 0x80) else 0)
+                per = [cost / float(n)] * n
+            else:
+                cost, per = self.zone_line_costs((hi << 8) | lo, n, b0)
             line += n
-            out.append((line, bool(b0 & 0x80),
-                        self.zone_cost((hi << 8) | lo, n, b0), n))
-            if line >= self.MAX_LINES:
-                break
+            out.append((line, bool(b0 & 0x80), cost, n, per))
         return out
 
 
@@ -1138,6 +1254,50 @@ def load_handover(path):
     return {"regs": {"a": a, "x": x, "y": y, "s": sp, "p": pp}, "ram": ram}
 
 
+def dli_lines(zones, vb_line):
+    """The lines, into the frame, at which MARIA raises the display interrupts of `zones`
+    (Bus.zones or Bus.zone_walk): the first line of every flagged zone, as far as MARIA's DMA
+    reads the list -- a zone starting on VBLANK's line `vb_line` is the last.
+
+    Every zone with the bit set in that reach raises its interrupt. An earlier
+    version fired only zones ending before the VBLANK line, which was an
+    invention: the test is on the zone's START, the line whose entry MARIA
+    fetches at the end of the zone before, not on its end. Donkey Kong puts
+    its ONLY display interrupt on the last visible zone, lines 240-247,
+    ending at line 248, and that filter silently dropped it: no interrupt, a
+    counter at $74 never decremented, and the game spinning at $E24A for ever
+    while looking like a cartridge that simply makes no sound. It starts at
+    240, so it fires. What MARIA never reads does not (Bus.zone_walk).
+    """
+    return [z[0] - z[3] for z in zones if z[1] and z[0] - z[3] <= vb_line]
+
+
+def zone_events(walk, base, vb_line, nmi=True, steal=True):
+    """One frame's display interrupts and DMA charges from Bus.zone_walk(), for run():
+    [(cycle, "dli"), (cycle, ("steal", cycles)), ...], unsorted, for a frame starting at
+    cycle `base` whose VBLANK rises on line `vb_line`."""
+    events = []
+    if nmi:
+        for first in dli_lines(walk, vb_line):
+            events.append((base + first * CYCLES_PER_LINE + DLI_LAG, "dli"))
+    # MARIA halts the 6502 while it draws, and it does so a scanline at a
+    # time. Charging a whole zone's worth in one lump at the zone boundary
+    # is not the same thing: it hands the CPU a burst of uninterrupted time
+    # and then takes a large block away, which is enough to make a game
+    # miss its own deadlines and write a garbage display-list pointer. So
+    # the cost is charged on the zone's scanlines, where it belongs, each its
+    # own (the lines of a holey zone differ: Bus.line_cost); a line past the
+    # last DMA line is not drawn and costs nothing.
+    if steal:
+        top = 0
+        for line_end, _dli, _cost, _height, per in walk:
+            for k, ln in enumerate(range(top + 1, line_end + 1)):
+                if ln <= vb_line:
+                    events.append((base + ln * CYCLES_PER_LINE, ("steal", per[k])))
+            top = line_end
+    return events
+
+
 def run(cart, frames, region="ntsc", drive=False, nmi=True, quiet=False,
         frame_nmi=False, steal=True, log=None, start_state=None, observer=None):
     """Execute the cartridge for `frames` frames, collecting audio writes.
@@ -1145,7 +1305,8 @@ def run(cart, frames, region="ntsc", drive=False, nmi=True, quiet=False,
     Interrupts follow the hardware: on the 7800 the ONLY thing that raises NMI
     is MARIA's display interrupt, taken as the flagged zone begins (the end of the
     zone before it) for every zone whose DLL entry
-    has bit 7 set. There is no separate vertical-blank interrupt. A game that
+    has bit 7 set, as far down the list as MARIA's DMA reads it (dli_lines).
+    There is no separate vertical-blank interrupt. A game that
     wants one puts a DLI on its last zone -- Asteroids does exactly that, with
     one DLI in seventeen zones -- while a game doing per-zone work raises many
     (Ms. Pac-Man: thirty).
@@ -1176,6 +1337,7 @@ def run(cart, frames, region="ntsc", drive=False, nmi=True, quiet=False,
         cpu.p = (r["p"] | U) & ~B & 0xFF
     lines = LINES[region]
     vb_line = lines - VBLANK_LINES[region]
+    bus.dma_lines = vb_line      # VBLANK's line: the last zone start whose entry MARIA reads
     frame_cycles = lines * CYCLES_PER_LINE
     start = cpu.cycles
 
@@ -1191,38 +1353,7 @@ def run(cart, frames, region="ntsc", drive=False, nmi=True, quiet=False,
 
         # The display list is rebuilt in RAM every frame by most games, so the
         # zone layout is read fresh rather than cached.
-        events = []
-        zones = bus.zones()
-        if nmi:
-            for line_end, dli, _cost, height in zones:
-                # Every zone with the bit set raises its interrupt. An earlier
-                # version fired only zones ending before the VBLANK line, which
-                # was an invention -- MARIA walks the list and does not consult
-                # anybody's notion of where vertical blank starts. Donkey Kong
-                # puts its ONLY display interrupt on the last visible zone,
-                # ending at line 248, and that filter silently dropped it: no
-                # interrupt, a counter at $74 never decremented, and the game
-                # spinning at $E24A for ever while looking like a cartridge
-                # that simply makes no sound.
-                first = line_end - height          # the flagged zone's first line
-                if dli and first < lines:
-                    events.append((base + first * CYCLES_PER_LINE + DLI_LAG, "dli"))
-        # MARIA halts the 6502 while it draws, and it does so a scanline at a
-        # time. Charging a whole zone's worth in one lump at the zone boundary
-        # is not the same thing: it hands the CPU a burst of uninterrupted time
-        # and then takes a large block away, which is enough to make a game
-        # miss its own deadlines and write a garbage display-list pointer. So
-        # the cost is spread across the zone's scanlines, where it belongs.
-        if steal:
-            top = 0
-            for line_end, _dli, cost, _height in zones:
-                n = max(1, line_end - top)
-                line_cost = cost / float(n)
-                for ln in range(top + 1, line_end + 1):
-                    if ln <= vb_line:
-                        events.append((base + ln * CYCLES_PER_LINE,
-                                       ("steal", line_cost)))
-                top = line_end
+        events = zone_events(bus.zone_walk(), base, vb_line, nmi=nmi, steal=steal)
         events.append((base + vb_line * CYCLES_PER_LINE, "vblank"))
         if frame_nmi and nmi:
             events.append((base + vb_line * CYCLES_PER_LINE, "dli"))

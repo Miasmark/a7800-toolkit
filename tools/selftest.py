@@ -1056,6 +1056,402 @@ def t_sim_timing():
     return "NMI at line %.2f, VBLANK at line %.2f of 263" % (nmi[0], vb[0])
 
 
+def _sim_zone_bus(entries, ctrl=0x40, charbase=0):
+    """A Bus with one display list in console RAM at $2200: `entries`' bytes, then the end."""
+    import cart
+    import sim
+    bus = sim.Bus(cart.Cart(os.path.join(ROOT, "tests", "carts", "synth128.a78")))
+    for i, v in enumerate(list(entries) + [0, 0]):
+        bus.ram[0x2200 + i] = v
+    bus.write(0x3C, ctrl)
+    bus.write(0x34, charbase)
+    return bus
+
+
+# Holey DMA, per scanline: (name, DLL byte 0, the display list's bytes, CTRL, CHARBASE, the
+# zone's cycles, each line's cycles top first, without the zone's share). What the old rule
+# (each object's base address, bit 12 alone, once a zone) charged is the last field.
+SIM_HOLES = [
+    ("no holey bits", 0x0F, [0x00, 0x18, 0xD0, 0x00], 0x40, 0, 220.352, [13.654] * 16, 220.352),
+    ("$D000 16 lines, H16", 0x4F, [0x00, 0x18, 0xD0, 0x00], 0x40, 0, 147.680, [9.112] * 16, 147.680),
+    ("$5000: A15 clear", 0x4F, [0x00, 0x18, 0x50, 0x00], 0x40, 0, 220.352, [13.654] * 16, 147.680),
+    ("character list at $5xxx", 0x47, [0xD6, 0x60, 0x50, 0x0C, 0x00], 0x40, 0x40, 308.264,
+     [38.297] * 8, 78.648),
+    ("characters at $F000", 0x4F, [0x00, 0x60, 0x20, 0x16, 0x00], 0x40, 0xF0, 167.488,
+     [10.350] * 16, 373.040),
+    ("two-byte characters at $D000", 0x40, [0x00, 0x60, 0x20, 0x1C, 0x00], 0x50, 0xD0, 12.993,
+     [11.105], 19.045),
+    ("H8: A15 and A11", 0x27, [0x00, 0x10, 0xC8, 0x00], 0x40, 0, 74.784, [9.112] * 8, 159.440),
+    ("rows cross into a hole", 0x4F, [0x00, 0x18, 0xC8, 0x00], 0x40, 0, 184.016,
+     [9.112] * 8 + [13.654] * 8, 220.352),
+    ("H16 and H8, a 16-line zone", 0x6F, [0x00, 0x18, 0xC0, 0x00], 0x40, 0, 184.016,
+     [9.112] * 8 + [13.654] * 8, 220.352),
+    ("the same, H16 alone", 0x4F, [0x00, 0x18, 0xC0, 0x00], 0x40, 0, 220.352, [13.654] * 16, 220.352),
+    ("into a hole along a line", 0x40, [0xF8, 0x10, 0x8F, 0x00], 0x40, 0, 17.040, [15.152], 21.582),
+    ("out of a hole: the object ends", 0x40, [0xF8, 0x10, 0x9F, 0x00], 0x40, 0, 11.000, [9.112],
+     11.000),
+    ("one object of two", 0x40, [0x00, 0x18, 0xD0, 0x00, 0x00, 0x18, 0xC0, 0x00], 0x40, 0, 19.030,
+     [17.142], 19.030),
+    ("both objects", 0x40, [0x00, 0x18, 0xD0, 0x00, 0x00, 0x18, 0xF0, 0x00], 0x40, 0, 13.500,
+     [11.612], 13.500),
+    ("the line cap", 0x40, [0x00, 0x10, 0xC0, 0x00] * 8, 0x40, 0, 110.508, [108.620], 110.508),
+    ("the cap, with a hole", 0x40, [0x00, 0x10, 0xC0, 0x00] * 8 + [0x00, 0x10, 0xD0, 0x00], 0x40, 0,
+     110.508, [108.620], 110.508),
+    ("a DLI zone", 0xC3, [0x00, 0x18, 0xD0, 0x00], 0x40, 0, 55.736, [9.112] * 4, 55.736),
+    ("a DLI, lines that differ", 0xCF, [0x00, 0x18, 0xC8, 0x00], 0x40, 0, 201.416,
+     [9.112] * 8 + [13.654] * 8, 237.752),
+    ("5-byte, offset 1 only", 0x41, [0x00, 0x40, 0xCF, 0x1C, 0x00], 0x40, 0, 22.600,
+     [9.595, 11.117], 24.122),
+    ("characters, offsets 15-8", 0x4F, [0x00, 0x60, 0x20, 0x1A, 0x00], 0x40, 0xC8, 221.944,
+     [10.350] * 8 + [17.157] * 8, 276.400),
+]
+
+
+def _sim_holes_wrong(names=None, lines=True):
+    """The SIM_HOLES cases the simulator's Bus now gets wrong: [(name, what, got, want)], the
+    zones' totals first, then (`lines`) each line's cost."""
+    import sim
+    bad = []
+    cases = [c for c in SIM_HOLES if names is None or c[0] in names]
+    for name, b0, ents, ctrl, cbase, total, _lines, _old in cases:
+        n = (b0 & 0x0F) + 1
+        got = _sim_zone_bus(ents, ctrl, cbase).zone_cost(0x2200, n, b0)
+        if abs(got - total) > 0.0015:
+            bad.append((name, "zone", round(got, 3), total))
+    for name, b0, ents, ctrl, cbase, total, lines, _old in (cases if lines and not bad else []):
+        bus = _sim_zone_bus(ents, ctrl, cbase)
+        n = (b0 & 0x0F) + 1
+        share = (sim.Bus.DMA_ZONE + (sim.Bus.DMA_DLI if b0 & 0x80 else 0)) / n
+        per = bus.zone_line_costs(0x2200, n, b0)[1]
+        if len(per) != n or any(abs(p - (w + share)) > 0.0015 for p, w in zip(per, lines)):
+            bad.append((name, "lines", [round(p - share, 3) for p in per], lines))
+    return bad
+
+
+def t_sim_holey():
+    """Holey DMA in the simulator's MARIA, decided per graphics fetch on the address MARIA
+    puts on the bus (graphics address plus the line's offset times 256): H16 drops it when A15
+    and A12 are set, H8 when A15 and A11 are, both bits either; a character list is never
+    checked, only the character's page (CHARBASE plus the offset); the first hole ends the
+    object; each scanline pays its own. Against vectors worked out from MAME's is_holey, the
+    a7800 fork and the openFPGA core, each with what the old once-a-zone, base-address, bit-12
+    rule charged, which must disagree where it was wrong. In-test mutants must fail."""
+    import sim
+    bad = _sim_holes_wrong(lines=False)
+    assert not bad, ("zones", bad)
+    bad = _sim_holes_wrong()
+    assert not bad, ("lines", bad)
+    # the old rule as a reference: each object's base address, bit 12, H16 only, the same on
+    # every line. It must reproduce what the simulator used to charge, and fail these.
+    old_wrong = {"$5000: A15 clear", "character list at $5xxx", "characters at $F000",
+                 "two-byte characters at $D000", "H8: A15 and A11", "rows cross into a hole",
+                 "H16 and H8, a 16-line zone", "into a hole along a line", "5-byte, offset 1 only",
+                 "characters, offsets 15-8", "a DLI, lines that differ"}
+
+    def old_line(self, objs, flags, off, bpc, charbase):
+        c, holes = self.DMA_LINE, 0
+        for five, chars, ga, w in objs:
+            if flags & 0x40 and ga & 0x1000:
+                w, holes = 0, holes + 1
+            if chars:
+                c += self.DMA_OBJ + self.DMA_FIVE + w * (1 + bpc) * self.DMA_BYTE
+            else:
+                c += self.DMA_OBJ + w * self.DMA_BYTE + (self.DMA_FIVE if five else 0)
+        if holes:
+            c += self.DMA_HOLE_LINE + self.DMA_HOLE_OBJ * holes
+        return min(c, self.DMA_LINE_CAP)
+
+    saved = sim.Bus.line_cost
+    try:
+        sim.Bus.line_cost = old_line
+        for name, b0, ents, ctrl, cbase, _t, _l, old in SIM_HOLES:
+            got = _sim_zone_bus(ents, ctrl, cbase).zone_cost(0x2200, (b0 & 0x0F) + 1, b0)
+            assert abs(got - old) < 0.0015, ("the old rule", name, got, old)
+        wrong = set(b[0] for b in _sim_holes_wrong())
+        assert wrong == old_wrong, ("the old rule fails", sorted(wrong ^ old_wrong))
+    finally:
+        sim.Bus.line_cost = saved
+    # mutants, each with the case that must catch it
+    holey = sim.Bus.__dict__["holey"]
+    first_hole = sim.Bus.__dict__["first_hole"]
+
+    def per_byte(cls, a, w, flags):          # MAME's: skip the holes, fetch the bytes after
+        ok = sum(1 for x in range(w) if not cls.holey(a + x, flags))
+        return None if ok == w else ok
+
+    def cap_first(self, *a):                 # the line cap applied before the hole terms
+        self.DMA_LINE_CAP = 1e9
+        whole = saved(self, *a)
+        self.DMA_HOLE_LINE = self.DMA_HOLE_OBJ = 0.0
+        bare = saved(self, *a)
+        del self.DMA_LINE_CAP, self.DMA_HOLE_LINE, self.DMA_HOLE_OBJ
+        return min(bare, sim.Bus.DMA_LINE_CAP) + (whole - bare)
+    mutants = [
+        ("holey", staticmethod(lambda a, f: bool(f & 0x40 and a & 0x1000 or f & 0x20 and a & 0x800)),
+         "$5000: A15 clear"),
+        ("holey", staticmethod(lambda a, f: bool(a & 0x8000 and f & 0x40 and a & 0x1000)),
+         "H8: A15 and A11"),
+        ("holey", staticmethod(lambda a, f: bool(a & 0x8000 and (f & 0x20 and a & 0x1000
+                                                               or f & 0x40 and a & 0x800))),
+         "the same, H16 alone"),
+        ("line_cost", lambda self, o, f, off, b, c: saved(self, o, f, 0, b, c), "rows cross into a hole"),
+        ("line_cost", lambda self, o, f, off, b, c: saved(self, o, f, off, b, 0x20),
+         "characters at $F000"),
+        ("first_hole", classmethod(per_byte), "out of a hole: the object ends"),
+        ("DMA_HOLE_LINE", 0.0, "$D000 16 lines, H16"),
+        ("DMA_LINE_CAP", 1e9, "the line cap"),
+        ("line_cost", cap_first, "the cap, with a hole"),
+        ("DMA_DLI", 0.0, "a DLI, lines that differ"),
+    ]
+    for attr, value, case in mutants:
+        keep = sim.Bus.__dict__[attr]
+        try:
+            setattr(sim.Bus, attr, value)
+            assert _sim_holes_wrong([case]), ("a mutant of %s passed" % attr, case)
+        finally:
+            setattr(sim.Bus, attr, keep)
+    assert sim.Bus.__dict__["holey"] is holey and sim.Bus.__dict__["first_hole"] is first_hole
+    # run() charges each line its own: the zone whose rows cross into a hole, through the
+    # frame's events, against the old even spread of the zone's total
+    bus = _sim_zone_bus([0x00, 0x18, 0xC8, 0x00])
+    for i, v in enumerate((0x4F, 0x22, 0x00)):
+        bus.ram[0x1800 + i] = v
+    bus.write(0x2C, 0x18)
+    bus.write(0x30, 0x00)
+    walk = bus.zone_walk()[:1]                  # the zone; RAM after it is not a list
+    steal = [e[1][1] for e in sim.zone_events(walk, 0, 242) if isinstance(e[1], tuple)]
+    want = [9.112 + 0.118] * 8 + [13.654 + 0.118] * 8
+    assert len(steal) == 16 and all(abs(s - w) < 0.0015 for s, w in zip(steal, want)), steal
+    even = [(e, d, c, h, [c / h] * h) for e, d, c, h, _p in walk]
+    spread = [e[1][1] for e in sim.zone_events(even, 0, 242) if isinstance(e[1], tuple)]
+    assert any(abs(s - w) > 0.5 for s, w in zip(spread, want)), "the even spread passed"
+    return ("%d vectors; the old rule is wrong on %d of them; %d mutants and the even spread caught"
+            % (len(SIM_HOLES), len(old_wrong), len(mutants)))
+
+
+def _dli_cart(work):
+    """A 32K cartridge whose list of lists is in its ROM and whose NMI handler counts at $1810:
+    zones 8* (line 0), 14 x 16, 8, 8* (lines 240-247: Donkey Kong's shape), 16* (248), 16,
+    16* (280), 16, 16. MARIA's DMA reads entries up to the one starting on line 242 (NTSC) or
+    292 (PAL), so NTSC raises 0 and 240, PAL 0, 240, 248 and 280."""
+    import asm
+    import cart as cart_module
+    dll = [0x87] + [0x0F] * 14 + [0x07, 0x87, 0x8F, 0x0F, 0x8F, 0x0F, 0x0F]
+    src = """
+    .org $8000
+reset:
+    SEI
+    CLD
+    LDX #$FF
+    TXS
+    LDA #$00
+    STA $1810
+    STA $1811
+    LDA #$90
+    STA $2C              ; DPPH
+    LDA #$02
+    STA $30              ; DPPL: the list of lists at $9002
+    LDA #$40
+    STA $3C              ; CTRL: DMA on
+loop:
+    JMP loop
+nmi:
+    INC $1810
+    BNE nmi_done
+    INC $1811
+nmi_done:
+    RTI
+pad:
+    .res $9000-pad,$00
+    .byte $00,$00        ; $9000: an empty display list
+""" + "".join("    .byte $%02X,$90,$00\n" % b for b in dll) + """
+vectors_pad:
+    .res $FFFA-vectors_pad,$00
+    .word nmi
+    .word reset
+    .word nmi
+"""
+    data = asm.Assembler().assemble(src.splitlines())
+    assert len(data) == 0x8000, len(data)
+    hdr = bytearray(128)
+    hdr[0] = 1
+    hdr[1:10] = b"ATARI7800"
+    hdr[49:53] = len(data).to_bytes(4, "big")
+    hdr[55] = 1
+    rom = os.path.join(work, "dli.a78")
+    io.open(rom, "wb").write(bytes(hdr) + bytes(data))
+    return cart_module.Cart(rom)
+
+
+# Display interrupts MARIA's DMA reaches: (name, zones as (height, DLI), CTRL, the lines that
+# fire on NTSC (VBLANK on line 242), on PAL (292)). The old walk ran to line 250 on both and
+# fired every flagged zone starting before line 263.
+SIM_DLIS = [
+    ("Donkey Kong's shape", [(8, 0)] * 30 + [(8, 1), (8, 0), (8, 0)], 0x40, [240], [240]),
+    ("past the DMA lines", [(8, 0)] * 31 + [(16, 1), (16, 0)], 0x40, [], [248]),
+    ("starts on VBLANK's line", [(8, 0)] * 30 + [(2, 0), (8, 1)], 0x40, [242], [242]),
+    ("starts a line after", [(8, 0)] * 30 + [(3, 0), (8, 1)], 0x40, [], [243]),
+    ("starts on the last DMA line", [(8, 0)] * 30 + [(1, 0), (8, 1)], 0x40, [241], [241]),
+    ("zone 0", [(8, 1)] + [(16, 0)] * 16, 0x40, [0], [0]),
+    ("PAL past line 250", [(16, 0)] * 17 + [(8, 0), (16, 1), (16, 0)], 0x40, [], [280]),
+    ("PAL, on VBLANK's line", [(16, 0)] * 18 + [(4, 0), (16, 1)], 0x40, [], [292]),
+    ("PAL, a line after", [(16, 0)] * 18 + [(5, 0), (16, 1)], 0x40, [], []),
+    ("several across the edge", [(4, 1)] + [(16, 0)] * 6 + [(16, 1)] + [(16, 0)] * 7
+     + [(14, 0), (8, 1), (16, 1), (16, 0)], 0x40, [0, 100, 242], [0, 100, 242, 250]),
+    ("DMA off", [(8, 0)] * 30 + [(8, 1), (8, 0), (8, 0)], 0x60, [], []),
+]
+DLI_PAD = 40                                    # entries in _dli_bus's list, blank ones after
+
+
+def _dli_bus(zones, ctrl, dma_lines):
+    import cart
+    import sim
+    bus = sim.Bus(cart.Cart(os.path.join(ROOT, "tests", "carts", "synth128.a78")))
+    pad = [(16, 0)] * (DLI_PAD - len(zones))    # blank zones after the list, as MARIA would see
+    for z, (h, dli) in enumerate(list(zones) + pad):
+        for i, v in enumerate(((0x80 if dli else 0) | (h - 1), 0x19, 0x00)):
+            bus.ram[0x1800 + 3 * z + i] = v
+    bus.ram[0x1900] = bus.ram[0x1901] = 0
+    bus.write(0x2C, 0x18)
+    bus.write(0x30, 0x00)
+    bus.write(0x3C, ctrl)
+    if dma_lines is not None:
+        bus.dma_lines = dma_lines
+    return bus
+
+
+def _dlis_wrong(fire=None, reach=None):
+    """The SIM_DLIS cases where the display interrupts raised, or the entries walked, differ:
+    [(name, region, got, want)]. The walk must read every entry whose zone starts no later than
+    VBLANK's line and no other (up to Bus.MAX_ZONES). `fire(zones, vb_line)` and
+    `reach(vb_line)`, the last line the walk reads an entry for, are for the mutants."""
+    import sim
+    fire = fire or sim.dli_lines
+    reach = reach or (lambda vb: vb)
+    bad = []
+    for name, zones, ctrl, ntsc, pal in SIM_DLIS:
+        for region, want in (("ntsc", ntsc), ("pal", pal)):
+            vb = sim.LINES[region] - sim.VBLANK_LINES[region]
+            bus = _dli_bus(zones, ctrl, reach(vb))
+            got = fire(bus.zones(), vb)
+            if got != want:
+                bad.append((name, region, got, want))
+            starts, line = [], 0
+            for h, _d in list(zones) + [(16, 0)] * (DLI_PAD - len(zones)):
+                if line <= vb and (ctrl & 0x60) == 0x40:
+                    starts.append(line)
+                line += h
+            walked = [e - h for e, _d, _c, h in bus.zones()]
+            if walked != starts[:sim.Bus.MAX_ZONES]:
+                bad.append((name, region, "walk", walked[-2:], starts[:sim.Bus.MAX_ZONES][-2:]))
+    return bad
+
+
+def _dli_last_entry(bs):
+    """t_sim_dli_reach on a bankset cartridge with bank RAM `bs`: the entry starting on
+    VBLANK's line is read and fires, but its display list is not; a line earlier it is."""
+    import sim
+    for gap, first, breaks in ((2, 242, False), (1, 241, True)):
+        bus = sim.Bus(bs)
+        ents = [(16, 0x1900)] * 15 + [(gap, 0x1900), (8, 0x4100)]
+        for z, (h, dl) in enumerate(ents):
+            for i, v in enumerate((((0x80 if dl == 0x4100 else 0) | (h - 1)), dl >> 8, dl & 0xFF)):
+                bus.write(0x1800 + 3 * z + i, v)
+        bus.write(0x1900, 0)
+        bus.write(0x1901, 0)
+        bus.write(0x2C, 0x18)
+        bus.write(0x30, 0x00)
+        bus.write(0x3C, 0x40)
+        walk = bus.zone_walk()
+        assert [w[0] - w[3] for w in walk][-1] == first and sim.dli_lines(walk, 242) == [first], walk[-1]
+        assert bool(bus.rule_breaks) == breaks, (first, bus.rule_breaks)
+        if breaks:
+            assert bus.rule_breaks["dl"][1] == 0x4101, bus.rule_breaks
+        else:
+            assert abs(walk[-1][2] - (sim.Bus.DMA_ZONE + sim.Bus.DMA_DLI)) < 1e-9, walk[-1]
+
+
+def t_sim_dli_reach():
+    """The simulator raises a display interrupt only for a DLL entry MARIA's DMA reads: one
+    whose zone starts no later than VBLANK's line (242 NTSC, 292 PAL), the entry the last DMA
+    line fetches; a list that runs past it into a flagged entry raises nothing more, while
+    Donkey Kong's shape (its only DLI on lines 240-247, ending at 248) still fires. Through
+    run() on a cartridge, counted by its own NMI handler on both regions, then on the walk
+    alone at each boundary; the old rule (a walk to line 250, any zone starting before line
+    263) and mutants of the boundary must fail."""
+    import sim
+    work = tempfile.mkdtemp(prefix="selftest-dlireach-")
+    try:
+        c = _dli_cart(work)
+        for region, want in (("ntsc", [0, 240]), ("pal", [0, 240, 248, 280])):
+            log = []
+            bus = sim.run(c, 5, region, log=log)
+            for f in range(2, 6):
+                got = [cyc / sim.CYCLES_PER_LINE for k, fr, cyc in log if k == "nmi" and fr == f]
+                assert [int(g) for g in got] == want, (region, f, got)
+                assert all(g - int(g) < 0.5 for g in got), (region, f, got)
+            n = bus.ram[0x1810] + 256 * bus.ram[0x1811]
+            assert n == 4 * len(want), (region, "the handler counted", n)
+    finally:
+        shutil.rmtree(work, True)
+    bad = _dlis_wrong()
+    assert not bad, bad
+    mutants = [
+        ("the old walk and rule", lambda zs, vb: [e - h for e, d, _c, h in zs if d and e - h < 263],
+         lambda vb: 249, "past the DMA lines"),
+        ("MAME 0.264's window", lambda zs, vb: [e - h for e, d, _c, h in zs if d and e - h < vb],
+         lambda vb: vb - 1, "starts on VBLANK's line"),
+        ("one entry more", lambda zs, vb: [e - h for e, d, _c, h in zs if d and e - h <= vb + 1],
+         lambda vb: vb + 1, "starts a line after"),
+        ("the zone's end", lambda zs, vb: [e - h for e, d, _c, h in zs if d and e <= vb], None,
+         "Donkey Kong's shape"),
+        ("the walk one entry on", None, lambda vb: vb + 1, "starts a line after"),
+    ]
+    for label, fire, reach, case in mutants:
+        caught = set(b[0] for b in _dlis_wrong(fire, reach))
+        assert case in caught, (label, sorted(caught))
+    # no steal past the last DMA line, and on PAL all 292 lines carry it (the old walk stopped
+    # at 256 on this list)
+    for zones, region, lines in (([(8, 0)] * 30 + [(8, 1), (8, 0), (8, 0)], "ntsc", 242),
+                                 ([(16, 0)] * 19, "pal", 292)):
+        vb = sim.LINES[region] - sim.VBLANK_LINES[region]
+        ev = [e[0] / sim.CYCLES_PER_LINE for e in
+              sim.zone_events(_dli_bus(zones, 0x40, vb).zone_walk(), 0, vb, nmi=False)]
+        assert ev == [float(ln) for ln in range(1, lines + 1)], (region, len(ev), ev[-3:])
+    # a Bus outside run() reaches VBLANK's NTSC line, 242: no entry starting at 243 is read
+    bus = _dli_bus([(8, 0)] * 30 + [(3, 0), (8, 1)], 0x40, None)
+    assert bus.dma_lines == 242 and len(bus.zone_walk()) == 31, (bus.dma_lines, len(bus.zone_walk()))
+    # The entry starting on VBLANK's line is read and fires, but MARIA does no line DMA for it,
+    # so its display list is never read: one in a bankset's own RAM breaks no rule there, and
+    # the entry costs only its fetch. A line earlier, the list is read and the rule breaks.
+    work = tempfile.mkdtemp(prefix="selftest-dlireach-")
+    try:
+        hdr = bytearray(128)
+        hdr[0] = 1
+        hdr[1:10] = b"ATARI7800"
+        hdr[49:53] = (0x10000).to_bytes(4, "big")
+        hdr[53], hdr[54] = 0x60, 0x00                  # bankset with bank RAM
+        hdr[55] = 1
+        rom = os.path.join(work, "bsram.a78")
+        io.open(rom, "wb").write(bytes(hdr) + bytes(0x10000))
+        import cart as cart_module
+        bs = cart_module.Cart(rom)
+        _dli_last_entry(bs)
+    finally:
+        shutil.rmtree(work, True)
+    # The simulator's own limit, not MARIA's (an owner item; docs/hardware.md): it walks 32
+    # entries at most, so a list of more is cut there and a later interrupt MARIA raises (here
+    # at line 240, the 35th entry) is lost. This fails when the limit is raised: update it then.
+    many = [(4, 0)] * 8 + [(8, 0)] * 26 + [(8, 1)]
+    for region in ("ntsc", "pal"):
+        vb = sim.LINES[region] - sim.VBLANK_LINES[region]
+        walk = _dli_bus(many, 0x40, vb).zone_walk()
+        assert len(walk) == sim.Bus.MAX_ZONES == 32 and sim.dli_lines(walk, vb) == [], (region, len(walk))
+    return ("NTSC %s, PAL %s through run(); %d lists at the boundaries; %d mutants caught; "
+            "no line DMA for the entry on VBLANK's line; the 32-entry limit pinned"
+            % ([0, 240], [0, 240, 248, 280], len(SIM_DLIS), len(mutants)))
+
+
 def _wb_setup(tag):
     """Point the workbench module at the synthetic cartridge and a fresh project."""
     import cart as cart_module
@@ -6127,6 +6523,8 @@ def main():
     r.check("sim bus", t_sim_bus)
     r.check("sim window", t_sim_window)
     r.check("sim timing", t_sim_timing)
+    r.check("sim holey DMA", t_sim_holey)
+    r.check("sim display interrupt reach", t_sim_dli_reach)
     r.check("sim machine", t_sim_machine)
     r.check("README tool list", t_readme)
     r.check("doc links", t_links)

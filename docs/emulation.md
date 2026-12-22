@@ -245,6 +245,11 @@ the bankset ones, and MAME with the a7800 patch runs both (below). *MAME only* i
 Turmoil (a KIL at `$D4A7` stops the program at frame 55; undiagnosed). Display-interrupt
 timing disagrees on 15 images, mostly where one side has no live list. Rerun it on a new MAME
 before trusting any of this: `python tools/mamecheck.py /path/to/roms --sample 60 --cache c`.
+These figures predate 2026-12-21, when the simulator changed two things. It stopped
+raising interrupts from DLL entries MARIA's DMA never reads, and it now decides holey DMA
+per fetch (docs/hardware.md). One new difference from MAME 0.264 is expected: a flagged
+zone that starts on VBLANK's line fires in the simulator, as in the openFPGA core and MAME
+with the fork's work, and does not fire in 0.264.
 
 ### MAME with the fork's work: bankset, POKEY at $0800, and the fork's MARIA timing
 

@@ -99,6 +99,34 @@ zone is drawn and its register writes apply to this zone". `making-a-game.md`
 said the interrupt comes "at the end of that zone". Both are now replaced by the
 account above.
 
+**Where MARIA stops reading the list.** Her last line of DMA is the one before VBLANK
+rises: after the zone-0 fetch at raster 16 she runs 242 line DMAs on NTSC (292 on PAL),
+for display-list lines 0-241. That last DMA still fetches the next entry. So a zone that
+starts on VBLANK's line (242 lines in, raster 258; 292 on PAL) is read, draws nothing, and
+its interrupt comes just after VBLANK rises. No later entry is read, and a list that runs on
+past the screen raises nothing more. The test is on the zone's start, not its end: Donkey
+Kong's only display interrupt is on its zone of lines 240-247, which ends at 248, and it
+fires.
+
+- The openFPGA core does this: <https://github.com/Miasmark/openfpga-7800> 6b5f5a1,
+  `src/fpga/mister/rtl/Maria/DMA.sv`:398-401 (no line DMA while `vblank`) and
+  `video_sync.sv`:147.
+- So does MAME with the fork's MARIA work: Miasmark/mame-Atari8bit7800 5b4a0d3,
+  `src/mame/atari/maria.cpp`:527-561.
+- MAME 0.264 and the 7800-devtools fork start the DMA a line early and read one entry
+  fewer: for them, a zone starting on line 241 is the last that raises its interrupt. No
+  console measurement here tells the two apart.
+
+*2026-12-21:* `sim.py` follows the core, and gives a zone that starts later neither an
+interrupt nor DMA time. Until then it walked every list to line 250 on both regions. On
+NTSC that raised interrupts from entries MARIA never reads, such as another screen's list
+laid out after this one's. On PAL it cut lists short at line 250. One limit stays: the
+simulator walks at most 32 entries (`Bus.MAX_ZONES`), which MARIA does not, so a list of more
+zones is still cut at the 32nd and its later interrupts and DMA are lost. A PAL list of 8-line
+zones needs about 37, and an NTSC list passes 32 with a few short zones at the top. Whether to
+raise the limit is an owner item; the walk now stops at VBLANK's line anyway, so it no longer
+needs one to end.
+
 ### Registers
 
 | addr | name | notes |
@@ -189,6 +217,9 @@ says 22,583 -- past the limit the 6502 keeps about 4.9 cycles of the line and th
 asked MARIA to draw is not drawn. `dmabudget.py` applies the cap per scanline and says which zones
 reach it. MAME with the fork's MARIA work and the fork itself agree on all 14 shapes compared,
 holey and interrupt shapes included. (`dmabudget.py --timing mame0264` is the first set.)
+`sim.py` uses the fork's figures, except that since 2026-12-21 it charges a hole in an indirect
+object as a whole character, as the Guide does, and ends a direct object at its first hole, where
+the fork fetches any later bytes that are not in a hole (below, *2026-12-21, the simulator*).
 
 Holey DMA is a large saving, not a rounding error -- two 20-byte objects over
 192 scanlines went from 1,412 iterations a frame to 1,825 -- and it is exactly
@@ -216,6 +247,53 @@ measuring cartridge (`probes/dma-costcart.py`) keeps its graphics at
 `$D000`. An 8-line zone there fetches only from `$D000-$D7FF`, where A11 is clear, which would explain why
 nothing changed. H8 has not been re-measured since.
 
+*2026-12-21, the simulator:* `sim.py` kept the measured rule until this date. It decided each
+zone once, on each object's base address, by bit 12 alone: H16 only, no A15, and a character
+object judged by its character list's address. So a game that keeps its character list at
+`$5xxx` under H16 was charged for none of its characters, about half of its DMA. It now decides
+each fetch as `is_holey` does in MAME (<https://github.com/mamedev/mame> e26608f,
+`src/mame/atari/maria.cpp`:166-171) and in the fork:
+
+- A direct object's byte x is fetched from its graphics address + x + offset x 256, and the
+  carry out of the low byte counts. Each line of a zone therefore has its own cost (the offset
+  counts down to 0), and an object can run into a hole partway along a line.
+- An indirect object is judged by its character's page, CHARBASE + offset. The character list
+  is never checked: MARIA reads it without the offset, and the hole test sits only on the
+  offset-added address. MAME, the fork and the openFPGA core all agree on this (core
+  6b5f5a1, `DMA.sv`:178-181 and 371-379), with one small difference: MAME and the forks test
+  only a two-byte character's first byte, while the core also tests the second (the character
+  pointer plus one), which differs only for character `$FF` on a page just below a 2K
+  boundary. The simulator follows MAME.
+- A15 is needed for both rules, so nothing below `$8000` is ever a hole.
+
+What a hole costs in the simulator:
+
+- **A hole ends the object.** This is what the cores derived from the schematic do (core
+  `DMA.sv`:371-379, `WIDTH <= 0`). MAME instead skips the holey byte, then fetches and charges
+  any non-hole bytes after it. The two differ only for an object that runs from a hole into a
+  non-hole within a line, and nothing here has measured that case. Every holey object measured
+  was in the hole throughout.
+- **A direct object's first hole** costs the fork's 3 clocks: `DMA_HOLE_OBJ`, plus
+  `DMA_HOLE_LINE` once on a line that has any hole.
+- **An indirect object's hole** costs a whole character, 6 clocks or 9 with two bytes a
+  character. That figure comes from three places:
+  - the Guide's Appendix 3 as revised;
+  - MAME with the fork's work since 2026-10-21 (Miasmark/mame-Atari8bit7800 5b4a0d3,
+    `maria.cpp`:285-291);
+  - the openFPGA core, whose README (`README.md`:433) says indirect holey DMA test
+    cartridges cost what the Guide gives there. Its console comparison covers the other
+    DMA carts; this case is not said to be measured.
+
+  The fork charged 3. So the simulator's holes follow the fork for direct objects and the
+  Guide for indirect ones.
+
+`run()` charges each line its own cost. The zone's DLL fetch and display-interrupt cost are
+spread evenly over its lines, so a zone without holes steals exactly what it did before. CHARBASE
+is the value in force at the frame's start: a display interrupt that moves it between a holey and
+a non-holey page mid-frame is not followed. That never matters for a character set below `$8000`.
+`zonebill.py` still decides direct objects the old way (base address, bit 12) and charges
+indirect ones in full.
+
 Two things that cost nothing extra, also measured, because both looked like
 plausible suspects for a discrepancy that turned out not to exist: **zone
 height** (8-scanline and 16-scanline zones with the same objects agree to
@@ -234,7 +312,8 @@ frame on DMA. A full screen of 16-byte-wide objects can pass 60%.
 
 With holey DMA on, graphics reads from the odd 4K blocks (16-line zones, bit 6) or
 odd 2K blocks (8-line zones, bit 5) return zero instead of fetching, and it only
-works above `$8000`. Games use it so one display list entry can span a region where most of the
+works above `$8000`. The bits are not tied to the zone's height: MARIA tests only the
+address, so a 16-line zone with bit 5 set loses the odd 2K blocks. Games use it so one display list entry can span a region where most of the
 graphics are absent, without paying DMA for the empty parts. If graphics vanish
 in a region that looks correct in the ROM, check the zone's holey bits.
 

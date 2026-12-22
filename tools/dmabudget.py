@@ -42,7 +42,9 @@ HOLEY DMA, and what it is worth
     $C800-$CFFF for one, so that result most likely came from test
     graphics where bit 11 was clear. See
     docs/hardware.md. `h` still just means "this zone's fetches fall in a
-    hole", whichever bit made it one.)
+    hole", whichever bit made it one.) (2026-12-21: sim.py now decides each fetch,
+    with A15 and the line's offset; this tool's `h` is unchanged. See
+    docs/hardware.md, "2026-12-21, the simulator".)
 
 WHAT DOES NOT COST WHAT YOU MIGHT THINK
     Zone height does not matter: the same objects in 8-scanline and

@@ -325,7 +325,10 @@ def write_dlitimes(timing, zones, frame, last, path, lines=263, top=16):
     over 113.5. Zone lines count from the first zone, as the probe prints them; interrupt and
     VBLANK lines are raster lines of the frame, as the probe prints them: the simulator's frame
     starts where VBLANK falls, which is `top` lines (16) into MAME's, so those are shifted by
-    `top` and wrap into the next frame past the last line."""
+    `top` and wrap into the next frame past the last line. The zones are the entries MARIA's
+    DMA reads (sim.Bus.zone_walk: none starting past VBLANK's line); the probe lists up to
+    263 lines or 41 entries, so for a list that runs past the screen the two listings end at
+    different rows (2026-12-21). Nothing parses the listing."""
     out = ["# from the simulator (no emulator): zone lines count from the first zone; "
            "nmi and mstat lines are raster lines of the frame"]
     bottom = 0
