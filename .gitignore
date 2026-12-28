@@ -5,6 +5,7 @@ __pycache__/
 # Local MAME config and screenshots -- machine-specific / transient, made by
 # whatever cartridge you last pointed a tool at, not toolkit content.
 /cfg/
+/nvram/
 /snap/
 
 # Any ROM someone drops in to test against -- never distribute a cartridge
