@@ -370,3 +370,14 @@ Mission, Summer Games, Winter Games),
 tools, for a 512K homebrew whose inter-bank calls go through a trampoline that
 `RTS`es into the destination. It shows what the format looks like when the
 tracer needs help, and why.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE), with two exceptions that hold other people's work:
+
+- **`tools/palette.py`**: the two MAME colour tables are data from MAME's `a7800.cpp`, by Dan Boris,
+  Fabio Priuli, Mike Saarna and Robert Tuccitto, under the BSD 3-clause licence. Its text stands above
+  the tables and has to stay with them.
+- **`tools/sign7800.py`**: the algorithm, the tables and the key material come from Bruce Tomlin's
+  `sign7800.c` (2004), itself hand-decompiled from Atari's own signing program. The original names no
+  licence, so the MIT licence here covers only what was newly written for the Python version.
