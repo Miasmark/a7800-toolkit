@@ -21,6 +21,19 @@ A name defined twice with different values is an error (the same value
 twice is not: listings from disasm.py before its fix repeat a block's
 label at the same address).
 
+An operand that doesn't fit its mode is an error, not a truncation: an
+immediate outside -128..255, a zero-page or indirect ((zp),Y, (zp,X))
+operand outside $00-$FF, an absolute one outside $0000-$FFFF, a .byte
+outside -128..255, a .word outside -$8000..$FFFF. `LDA (PTR),Y` with PTR at
+$4E39 used to assemble as `LDA ($39),Y` and read the wrong pointer.
+
+An instruction keeps its first pass's size. A name not yet known on the
+first pass is taken as absolute; if it turns out to be zero page, the
+absolute form is emitted (valid, a byte longer). The other way round (zero
+page first, absolute now: a seeded name the source defines again after the
+line that uses it) is an error that says so, where it used to be reported
+only as "pc drift" at a later line.
+
 Usage:
     python asm.py <file.asm> [-o out.bin]
 """
@@ -207,6 +220,8 @@ class Assembler:
                 fill = self.value(parts[1], True) if len(parts) == 2 else 0xFF
                 if n < 0:
                     raise AsmError("line %d: .res count is negative" % ln)
+                if not -0x80 <= fill <= 0xFF:
+                    raise AsmError("line %d: .res fill $%X is not a byte" % (ln, fill))
                 layout.append((ln, pc, "res", fill, n))
                 pc += n
                 continue
@@ -224,7 +239,7 @@ class Assembler:
             mode, _ = self.parse_operand(mn, opnd, pc, False, force)
             if (mn, mode) not in ENC:
                 raise AsmError("line %d: no opcode for %s %s" % (ln, mn, mode))
-            layout.append((ln, pc, "insn", (mn, force), opnd))
+            layout.append((ln, pc, "insn", (mn, force, mode), opnd))
             pc += self.size(mode)
 
         # ---- pass 2: emit ----
@@ -243,12 +258,29 @@ class Assembler:
                 for t in b:
                     v = self.value(t, True)
                     if a == "byte":
+                        if not -0x80 <= v <= 0xFF:
+                            raise AsmError("line %d: .byte %s is $%X, not a byte"
+                                           % (ln, t.strip(), v))
                         out.append(v & 0xFF)
                     else:
+                        if not -0x8000 <= v <= 0xFFFF:
+                            raise AsmError("line %d: .word %s is $%X, more than 16 bits"
+                                           % (ln, t.strip(), v))
                         out += bytes((v & 0xFF, (v >> 8) & 0xFF))
             else:
-                mn, force = a
+                mn, force, mode1 = a
                 mode, v = self.parse_operand(mn, b, at, True, force)
+                if self.size(mode) != self.size(mode1):
+                    if ZP_OF.get(mode1) == mode:
+                        # absolute on the first pass (the name wasn't known yet),
+                        # zero page now: keep the absolute form and its size
+                        mode = mode1
+                    else:
+                        raise AsmError(
+                            "line %d: %s %s: the operand is $%04X here, but the first "
+                            "pass took it as zero page: a name used before the source "
+                            "defines it, with an earlier value then (a seeded symbol "
+                            "defined again)" % (ln, mn, b.strip(), v))
                 out.append(ENC[(mn, mode)])
                 if mode == "rel":
                     d = v - (at + 2)
@@ -256,8 +288,19 @@ class Assembler:
                         raise AsmError("line %d: branch out of range (%d)" % (ln, d))
                     out.append(d & 0xFF)
                 elif m6502.MODES[mode] == 1:
+                    lo = -0x80 if mode == "imm" else 0
+                    if not lo <= v <= 0xFF:
+                        what = {"imm": "an immediate is a byte (-128..255)",
+                                "izx": "an indirect operand must be zero page ($00-$FF)",
+                                "izy": "an indirect operand must be zero page ($00-$FF)"
+                                }.get(mode, "a zero-page operand is $00-$FF")
+                        raise AsmError("line %d: %s %s is $%X: %s"
+                                       % (ln, mn, b.strip(), v, what))
                     out.append(v & 0xFF)
                 elif m6502.MODES[mode] == 2:
+                    if not 0 <= v <= 0xFFFF:
+                        raise AsmError("line %d: %s %s is $%X: an address is $0000-$FFFF"
+                                       % (ln, mn, b.strip(), v))
                     out += bytes((v & 0xFF, (v >> 8) & 0xFF))
         return bytes(out)
 

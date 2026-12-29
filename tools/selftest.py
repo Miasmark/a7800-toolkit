@@ -4886,6 +4886,61 @@ def t_asm_names():
             "seeded symbol are allowed")
 
 
+def t_asm_operands():
+    """An operand that doesn't fit its mode is refused, not cut to fit.
+
+    `LDA (PTR),Y` with PTR at $4E39 assembled as `LDA ($39),Y`: the high byte
+    dropped, no error, the wrong pointer read (Spelunky 7800, G3-6). The same
+    silent cut hid `CPY #PWNEAR` with PWNEAR 1000 (Triangulum Privateer's
+    mines: compared with 232). A name not yet known on the first pass is
+    absolute; zero page later, the absolute form stays (it used to stop with
+    "pc drift" at the next line). Zero page first and absolute later (a seeded
+    name defined again after its use) is refused with the reason.
+    """
+    import asm
+
+    def refused(src, want, why):
+        try:
+            asm.Assembler().assemble(src)
+        except asm.AsmError as e:
+            if want not in str(e):
+                raise AssertionError("%s: refused for the wrong reason: %s"
+                                     % (why, e))
+            return
+        raise AssertionError("%s was accepted" % why)
+
+    org = ".org $8000"
+    refused(["P = $4E39", org, "  LDA (P),Y"], "must be zero page",
+            "an indirect-indexed operand past $FF")
+    refused(["P = $4E39", org, "  LDA (P,X)"], "must be zero page",
+            "an indexed-indirect operand past $FF")
+    refused([org, "  CPY #1000"], "an immediate is a byte",
+            "an immediate past 255")
+    refused([org, "L:", "  .byte L"], "not a byte", "a .byte past 255")
+    refused([org, "  .word 65536"], "more than 16 bits", "a .word past $FFFF")
+    refused([org, "  .res 2,256"], "not a byte", "a .res fill past 255")
+    a = asm.Assembler()
+    a.sym["T"] = 0x10                        # seeded: zero page
+    try:
+        a.assemble([org, "  LDA T", "T:", "  NOP"])
+    except asm.AsmError as e:
+        if "first pass took it as zero page" not in str(e):
+            raise AssertionError("a seeded name defined again: wrong reason: %s" % e)
+    else:
+        raise AssertionError("a seeded zero-page name defined again later was accepted")
+    got = bytes(asm.Assembler().assemble([org, "  LDA F", "F = $10"]))
+    if got != b"\xad\x10\x00":
+        raise AssertionError("a forward zero-page name: %s, not the absolute LDA $0010"
+                             % got.hex())
+    got = bytes(asm.Assembler().assemble(
+        ["P = $80", org, "  LDA (P),Y", "  LDA #$FF", "  LDA #<$1234", "  .byte $FF,<P"]))
+    if got != b"\xb1\x80\xa9\xff\xa9\x34\xff\x80":
+        raise AssertionError("operands that fit changed: %s" % got.hex())
+    return ("indirect, immediate, .byte, .word and .res operands that don't fit are "
+            "refused; a forward zero-page name stays absolute; a seeded zero-page "
+            "name defined again is refused with the reason")
+
+
 def t_bundle_reproducible():
     """The same manifest and patches give the same bundle, byte for byte.
 
@@ -6104,6 +6159,7 @@ def main():
     r.check("forth decompiler", t_forth_decompiler)
     r.check("8-bit cartridge tracer", t_a8dis)
     r.check("assembler names", t_asm_names)
+    r.check("assembler operands", t_asm_operands)
     r.check("patch sets", t_patchset)
     r.check("patch sets that grow", t_patchset_grow)
     r.check("patch set lint", t_patchset_lint)
